@@ -22,14 +22,138 @@ targets:
       - *controller_rtl
       - ../../dv/integration/coordinator_tb.sv
     compile_args: *controller_flags
+  performance_snapshot:
+    simulator: verilator
+    top: performance_snapshot_tb
+    sources:
+      - *controller_rtl
+      - ../../dv/integration/performance_snapshot_tb.sv
+    compile_args: [--timescale-override, 1ns/1ps, --output-split, "10000", --output-split-cfuncs, "100", -j, "4", -MAKEFLAGS, "OPT_FAST=-O0 OPT_SLOW=-O0"]
+  axi_bridge:
+    simulator: verilator
+    top: lpddr5_mc_axi_bridge_tb
+    sources:
+      - ../../rtl/contracts/lpddr5_mc_contract_pkg.sv
+      - ../../rtl/cdc/lpddr5_mc_reset_sync.sv
+      - ../../rtl/cdc/lpddr5_mc_cdc_fence.sv
+      - ../../rtl/cdc/lpddr5_mc_async_fifo.sv
+      - ../../rtl/host/lpddr5_mc_host_pkg.sv
+      - ../../rtl/host/lpddr5_mc_axi_pkg.sv
+      - ../../rtl/host/lpddr5_mc_axi_endpoint.sv
+      - ../../rtl/host/lpddr5_mc_axi_bridge.sv
+      - ../../dv/host/axi/lpddr5_mc_axi_bridge_tb.sv
+    compile_args: *controller_flags
+  maintenance:
+    simulator: verilator
+    top: lpddr5_mc_maintenance_tb
+    sources:
+      - ../../rtl/contracts/lpddr5_mc_contract_pkg.sv
+      - ../../rtl/channel/lpddr5_mc_channel_pkg.sv
+      - ../../rtl/channel/lpddr5_mc_maintenance.sv
+      - ../../dv/channel/lpddr5_mc_maintenance_tb.sv
+    compile_args: *controller_flags
+  inline_scrub:
+    simulator: verilator
+    top: lpddr5_mc_inline_tb
+    sources:
+      - ../../rtl/contracts/lpddr5_mc_contract_pkg.sv
+      - ../../rtl/ecc/lpddr5_mc_ecc_pkg.sv
+      - ../../rtl/channel/lpddr5_mc_channel_pkg.sv
+      - ../../rtl/ecc/lpddr5_mc_inline.sv
+      - ../../dv/channel/lpddr5_mc_inline_tb.sv
+    compile_args: *controller_flags
+  scheduler:
+    simulator: verilator
+    top: lpddr5_mc_scheduler_tb
+    sources:
+      - ../../rtl/contracts/lpddr5_mc_contract_pkg.sv
+      - ../../rtl/channel/lpddr5_mc_channel_pkg.sv
+      - ../../rtl/channel/lpddr5_mc_scheduler.sv
+      - ../../dv/channel/lpddr5_mc_scheduler_tb.sv
+    compile_args: [-Wall, --output-split, "10000", --output-split-cfuncs, "100"]
+  ecc_codewords:
+    simulator: verilator
+    top: lpddr5_mc_ecc_tb
+    sources: [../../rtl/ecc/lpddr5_mc_ecc_pkg.sv, ../../dv/channel/lpddr5_mc_ecc_tb.sv]
+    compile_args: *controller_flags
+  register_generation:
+    simulator: command
+    compile: [python3, --version]
+    run: [python3, -B, ../../tools/generate.py, --check]
+  link_ecc_model:
+    simulator: command
+    compile: [python3, --version]
+    run: [python3, -B, run_contract_tests.py]
 tests:
   notification:
     target: notification
     pass_marker: NOTIFICATION_INTEGRATION_PASS
+    verification_inputs: []
     timeout_seconds: 60
   coordinator:
     target: coordinator
     pass_marker: COORDINATOR_INTEGRATION_PASS
+    verification_inputs: []
     timeout_seconds: 60
+  performance_snapshot:
+    target: performance_snapshot
+    pass_marker: PERFORMANCE_SNAPSHOT_PASS
+    verification_inputs: []
+    timeout_seconds: 600
+  axi_bridge:
+    target: axi_bridge
+    pass_marker: "AXI_BRIDGE_PASS"
+    verification_inputs: []
+    timeout_seconds: 120
+  maintenance:
+    target: maintenance
+    pass_marker: "PASS maintenance:"
+    verification_inputs: []
+    timeout_seconds: 120
+  inline_scrub:
+    target: inline_scrub
+    pass_marker: "PASS inline:"
+    verification_inputs: []
+    timeout_seconds: 120
+  scheduler:
+    target: scheduler
+    pass_marker: "PASS scheduler:"
+    verification_inputs: []
+    timeout_seconds: 300
+  ecc_codewords:
+    target: ecc_codewords
+    args: ["+vectors={manifest_dir}/../../dv/channel/vectors"]
+    pass_marker: "PASS ECC: eight independent payloads, every single/double inline72/link137/DMI22 fault"
+    verification_inputs: [../../dv/channel/vectors/ecc.txt]
+  register_generation:
+    target: register_generation
+    verification_inputs:
+      - ../../tools/generate.py
+      - ../../dv/contracts/configuration.py
+      - ../../dv/contracts/profiles.py
+      - ../../dv/contracts/waveform_oracle.py
+      - ../../dv/contracts/wck.py
+      - ../../config/contracts/example.json
+      - ../../config/contracts/registers.json
+      - ../../config/contracts/profiles.json
+      - ../../config/generated/example-register-image.json
+      - ../../rtl/generated/lpddr5_mc_register_pkg.sv
+      - ../../sw/generated/lpddr5_mc_registers.h
+      - ../../docs/programming/registers.md
+  link_ecc_model:
+    target: link_ecc_model
+    args: [test_contracts.LinkEccTests.test_all_single_and_double_error_locations]
+    verification_inputs:
+      - run_contract_tests.py
+      - ../../dv/tests/test_contracts.py
+      - ../../dv/contracts/link_ecc.py
+      - ../../dv/contracts/pin_oracle.py
+      - ../../dv/contracts/read_completion.py
+      - ../../dv/contracts/schedule.py
+      - ../../dv/contracts/update.py
+      - ../../dv/contracts/wck.py
+      - ../../config/reference/wck_profiles.json
+      - ../../config/reference/link_ecc_matrix.json
 test_lists:
   control-smoke: [notification, coordinator]
+  controller-acceptance: [notification, coordinator, performance_snapshot, axi_bridge, maintenance, inline_scrub, ecc_codewords, link_ecc_model, scheduler, register_generation]

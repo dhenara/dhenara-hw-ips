@@ -1,4 +1,4 @@
-.PHONY: prepare check check-controller format generate
+.PHONY: prepare check check-controller format generate list-checks
 
 BUILD_SUBDIR ?= contract-smoke
 SUITE ?= all
@@ -17,3 +17,6 @@ format:
 
 generate:
 	python3 ips/lpddr5_mc/tools/generate.py
+
+list-checks:
+	@python3 -B ips/lpddr5_mc/tools/list_checks.py --suite "$${SUITE:-all}" $${INVENTORY:+--output "$$INVENTORY"}

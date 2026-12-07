@@ -14,6 +14,32 @@ import check_controller
 
 
 class PublicMakeSelectionTests(unittest.TestCase):
+    def test_check_inventory_matches_native_connected_plan_and_channel_testbenches(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "inventory file.json"
+            command = ["make", "--no-print-directory", "list-checks"]
+            subprocess.run([*command, f"INVENTORY={output}"], cwd=check_controller.REPO, check=True)
+            inventory = json.loads(output.read_bytes())
+            lists = inventory["test_lists"]
+            plan = check_controller.plan(Path(scratch), "test", "connected")
+            self.assertEqual(lists["connected"], [step["name"] for step in plan])
+            for step in plan:
+                self.assertEqual(
+                    inventory["test_inputs"][step["name"]]["timeout_seconds"], step["timeout_seconds"] + 300
+                )
+            for family in lists["channel"]:
+                self.assertTrue((check_controller.IP / "dv/channel" / f"lpddr5_mc_{family}_tb.sv").is_file())
+            for suite in ("connected", "channel"):
+                self.assertTrue(set(lists[f"{suite}-smoke"]) < set(lists[suite]))
+                scoped = json.loads(subprocess.check_output([*command, f"SUITE={suite}"], cwd=check_controller.REPO))
+                self.assertEqual(scoped["test_lists"], {k: lists[k] for k in (suite, f"{suite}-smoke")})
+                self.assertEqual(scoped["test_inputs"], inventory["test_inputs"] if suite == "connected" else {})
+            result = subprocess.run(
+                [*command, "INVENTORY=relative.json"], cwd=check_controller.REPO, capture_output=True
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"absolute inventory path", result.stderr)
+
     def test_explicit_selection_reaches_the_manifest_and_unselected_steps_stay_local(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "test output"

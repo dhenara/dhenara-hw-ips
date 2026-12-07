@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.pycache_prefix = str(Path(os.environ["DHENARA_AGENT_TOOL_STORAGE_ROOT"]) / "lpddr5-channel/pycache")
 
+from families import FAMILIES  # noqa: E402
 from make_vectors import generate, validate_fsp  # noqa: E402
 
 IP = Path(__file__).resolve().parents[2]
@@ -45,24 +46,7 @@ def main() -> None:
     parser.add_argument(
         "--family",
         action="append",
-        choices=(
-            "notifications",
-            "ecc",
-            "data",
-            "wck",
-            "config",
-            "scheduler",
-            "fairness",
-            "epochs",
-            "inline",
-            "update",
-            "maintenance",
-            "fsp",
-            "lifecycle",
-            "register_io",
-            "granule_adapter",
-            "channel",
-        ),
+        choices=FAMILIES,
     )
     parser.add_argument("--trace-epochs", action="store_true")
     parser.add_argument("--per-bank-refresh", action="store_true")
@@ -124,13 +108,14 @@ def main() -> None:
         "TMPDIR": str(temporary),
         "PYTHONPYCACHEPREFIX": str(root / "lpddr5-channel/pycache"),
     }
+    observer = None
     if args.channel_observer:
         sys.path[:0] = [str(IP / "dv"), str(IP / "dv/integration")]
         from observations import binding_digest, bindings
         from observations import check as check_channel
 
         profiles = bindings()
-        profile_sha256 = binding_digest(profiles)
+        observer = (check_channel, profiles, binding_digest(profiles))
         report.with_name(report.stem + "-profiles.json").write_text(json.dumps(profiles, indent=2) + "\n")
     commands = []
     result = {
@@ -179,7 +164,7 @@ def main() -> None:
             raise RuntimeError(f"Command failed: {argv[0]} ({outcome.returncode})")
 
     try:
-        if args.channel_observer:
+        if observer is not None:
             tool_environment["PYTHONPATH"] = os.pathsep.join(
                 (str(IP / "dv/channel"), str(IP / "dv"), str(IP / "dv/integration"))
             )
@@ -191,7 +176,7 @@ def main() -> None:
                     str(report.with_name(report.stem + "-units.json")),
                 ]
             )
-            result["profile_sha256"] = profile_sha256
+            result["profile_sha256"] = observer[2]
             if args.prepare_observer:
                 run(
                     [
@@ -280,24 +265,7 @@ def main() -> None:
                     *map(str, sources),
                 ]
             )
-        for family in args.family or (
-            "notifications",
-            "ecc",
-            "data",
-            "wck",
-            "config",
-            "scheduler",
-            "fairness",
-            "epochs",
-            "inline",
-            "update",
-            "maintenance",
-            "fsp",
-            "lifecycle",
-            "register_io",
-            "granule_adapter",
-            "channel",
-        ):
+        for family in args.family or FAMILIES:
             top = f"lpddr5_mc_{family}_tb"
             folder = build / family
             run(
@@ -328,16 +296,15 @@ def main() -> None:
             simulation = [str(folder / ("V" + top)), "+vectors=" + str(build / "vectors")]
             if family == "channel":
                 simulation.append(f"+channel_case={args.channel_case}")
-                if args.channel_observer:
-                    simulation.extend(
-                        ["+channel_observations=" + str(raw), "+channel_profile_sha256=" + profile_sha256]
-                    )
+                if observer is not None:
+                    simulation.extend(["+channel_observations=" + str(raw), "+channel_profile_sha256=" + observer[2]])
                 if args.trace_epochs:
                     simulation.append("+trace_epochs")
             if family == "fairness":
                 simulation.append("+fairness_trace=" + str(report.with_name("fairness.jsonl")))
             run(simulation)
-            if args.channel_observer:
+            if observer is not None:
+                check_channel, profiles, _ = observer
                 with raw.open() as stream:
                     result["channel_observations"] = check_channel((json.loads(line) for line in stream), profiles)
                 result["raw_trace_sha256"] = hashlib.sha256(raw.read_bytes()).hexdigest()

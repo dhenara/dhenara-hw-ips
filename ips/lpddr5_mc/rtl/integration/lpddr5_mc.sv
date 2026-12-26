@@ -139,6 +139,7 @@ module lpddr5_mc #(
   logic [CHANNELS-1:0][31:0] train_token;
   logic host_fatal,host_recover,host_rearm,host_rearm_ready,host_initialized,host_config_active,host_fault,host_config_valid,host_config_ready;
   logic force_channel_fault,rejected,late_error;
+  logic [PORTS-1:0] posted_late_toggle;
   logic [31:0] stale_completions;
   logic [63:0] accepted_addresses,grant_cycles;
   (* ASYNC_REG="TRUE" *) logic [1:0] busy_cq,fault_cq;
@@ -193,7 +194,7 @@ module lpddr5_mc #(
     .ADDRESS_BITS(ADDRESS_BITS),.QUEUE_DEPTH(DEPTH),.PUBLICATION_TIMEOUT(PUBLICATION_TIMEOUT)) apb (
     .pclk(pclk_i),.preset_n(prst_n),.cold_preset_n(cold_prst_n),.psel_i,.penable_i,.request_i(apb_i),.pready_o,.response_o(apb_o),
     .enabled_i(global_pq.enabled),.quiesced_i(global_pq.quiesced),.host_settled_i(global_pq.settled),.active_fsp_i(active_image[0][INDEX_DVFS][1:0]),
-    .link_fault_i(p_transport_fault),.recovery_confirmed_i(global_dvalid && global_d.recovered),
+    .posted_late_toggle_i(posted_late_toggle),.link_fault_i(p_transport_fault),.recovery_confirmed_i(global_dvalid && global_d.recovered),
     .global_status_valid_i(global_dvalid),.global_status_i(global_image),.global_status_ready_o(unused_global_ready),
     .status_valid_i(p_status_valid),.status_i(p_status),.status_ready_o(p_status_ready),
     .config_valid_o(publication_valid),.config_ready_i(publication_ready),.config_o(publication),.config_image_o(publication_image),.config_boot_epoch_o(publication_boot),
@@ -244,7 +245,7 @@ module lpddr5_mc #(
     .ID_BITS(ID_BITS),.ADDRESS_BITS(ADDRESS_BITS),.DEPTH(DEPTH),.PER_BANK_REFRESH(PER_BANK_REFRESH)) datapath (
     .clk_ck_i,.rst_ni(crst_n),.cold_rst_ni(cold_rst_n),.enable_i(enabled_o),.fatal_i(host_fatal),.recover_i(host_recover),.rearm_i(host_rearm),
     .host_config_valid_i(host_config_valid),.host_config_ready_o(host_config_ready),.host_config_i(installed_host),
-    .rearm_ready_o(host_rearm_ready),.initialized_o(host_initialized),.host_config_valid_o(host_config_active),.host_fault_o(host_fault),.host_settled_o,.late_error_o(late_error),.stale_completions_o(stale_completions),
+    .rearm_ready_o(host_rearm_ready),.initialized_o(host_initialized),.host_config_valid_o(host_config_active),.host_fault_o(host_fault),.host_settled_o,.late_error_o(late_error),.posted_late_toggle_o(posted_late_toggle),.stale_completions_o(stale_completions),
     .axi_clk_i,.axi_rst_ni,.awvalid_i,.arvalid_i,.wvalid_i,.awready_o,.arready_o,.wready_o,.aw_i,.ar_i,.w_i,
     .bvalid_o,.rvalid_o,.bready_i,.rready_i,.b_o,.r_o,
     .channel_config_i(channel_config),.mailbox_i(mailbox_value),.command_valid_i(channel_command_valid),.command_i(channel_command),.command_ready_o(command_ready),.command_rejected_o(command_rejected),

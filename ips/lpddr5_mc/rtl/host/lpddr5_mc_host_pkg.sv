@@ -42,7 +42,7 @@ package lpddr5_mc_host_pkg;
     lpddr5_mc_axi_address_t axi;
     logic [5:0] slot;
     logic [15:0] generation;
-    logic [31:0] sequence_number;
+    logic [63:0] sequence_number;
   } lpddr5_mc_host_address_t;
 
   typedef struct packed {

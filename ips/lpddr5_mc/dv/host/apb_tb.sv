@@ -7,7 +7,7 @@ module apb_tb;
   localparam int PUBLICATION_TIMEOUT = 900;
   logic pclk = 0;
   always #5 pclk <= ~pclk;
-  logic preset_n = 0;
+  logic preset_n = 0, cold_preset_n = 0;
   logic psel = 0, penable = 0, pready;
   lpddr5_mc_apb_request_t req = '0;
   lpddr5_mc_apb_response_t rsp;
@@ -40,9 +40,9 @@ module apb_tb;
   bit trace_abort = 0;
 
   lpddr5_mc_apb #(.PUBLICATION_TIMEOUT(PUBLICATION_TIMEOUT)) dut (
-    .pclk, .preset_n, .cold_preset_n(preset_n), .psel_i(psel), .penable_i(penable), .request_i(req),
+    .pclk, .preset_n, .cold_preset_n, .psel_i(psel), .penable_i(penable), .request_i(req),
     .pready_o(pready), .response_o(rsp), .enabled_i(enabled), .quiesced_i(quiesced),
-    .host_settled_i(settled), .active_fsp_i(active_fsp), .link_fault_i(link_fault),
+    .host_settled_i(settled), .active_fsp_i(active_fsp), .posted_late_toggle_i('0), .link_fault_i(link_fault),
     .recovery_confirmed_i(recovery), .global_status_valid_i(global_valid),
     .global_status_i(global_status), .global_status_ready_o(global_ready),
     .status_valid_i(status_valid), .status_i(status), .status_ready_o(status_ready),
@@ -245,8 +245,24 @@ module apb_tb;
     ack_valid = 0;
   endtask
 
+  // Sample actual register reads independently of the traffic admission fence.
+  task automatic check_visible_profile(input logic expected_valid, input logic [31:0] expected_epoch);
+    logic [31:0] status_word, epoch_word;
+    read_reg(18'h0c, status_word);
+    read_reg(18'h24, epoch_word);
+    if(status_word[0]!=expected_valid || epoch_word!=expected_epoch)
+      $display("APB_PROFILE_MISMATCH valid=%b expected=%b epoch=%0d expected_epoch=%0d busy=%b status=%h",
+        status_word[0],expected_valid,epoch_word,expected_epoch,busy,status_word);
+    check(status_word[0]==expected_valid && epoch_word==expected_epoch,
+          "software profile changed before publication completed");
+  endtask
+
   task automatic publish(input logic [31:0] boot_epoch = 0,input bit dvfs_go=0);
+    logic visible_before;
+    logic [31:0] epoch_before;
+    visible_before=cfg_good;epoch_before=epoch;
     if(dvfs_go) write_reg(18'h30,32'h100,2);else write_reg(18'h20, 1);
+    check_visible_profile(visible_before,epoch_before);
     wait(cfg[0].prepare);
     #1;
     check(cfg[1].epoch == cfg[0].epoch && cfg[1].prepare && cfg[1].destinations == cfg[0].destinations &&
@@ -261,15 +277,78 @@ module apb_tb;
     check(cfg_image[0] == held_image && cfg[0].payload_crc == held_crc, "frozen snapshot changed");
     send_ack(2'b01, LPDDR5_MC_CONFIG_PREPARE, held_sequence);
     check(!cfg_good && !cfg[0].commit, "partial prepare committed");
+    check_visible_profile(visible_before,epoch_before);
     send_ack(2'b10, LPDDR5_MC_CONFIG_PREPARE, held_sequence);
     wait(cfg[0].commit);
     repeat(2) @(negedge pclk);
     send_ack(2'b01, LPDDR5_MC_CONFIG_COMMIT, held_sequence);
     check(!cfg_good, "partial commit enabled admission");
+    check_visible_profile(visible_before,epoch_before);
     send_ack(2'b10, LPDDR5_MC_CONFIG_COMMIT, held_sequence);
     #1;
     check(cfg_good && !fault && !busy && epoch == held_sequence, "all-channel publication failed");
     check(active_image[0] == held_image && active_image[1] == cfg_image[1], "published image differs");
+    check_visible_profile(1,held_sequence);
+    if(visible_before) $display("APB_PROFILE_REPLACEMENT_PASS dvfs=%b previous=%0d current=%0d",dvfs_go,epoch_before,epoch);
+  endtask
+
+  // A duplicate from the last successful COMMIT arrives on the same PCLK
+  // edge as a new GO. There is no outstanding transaction to acknowledge.
+  task automatic check_idle_ack_collision(input bit dvfs_go);
+    logic [31:0] old_epoch, old_target, value;
+    lpddr5_mc_register_image_t [1:0] old_image;
+    logic access_error;
+    check(cfg_good && !fault && !busy, "idle collision requires a committed profile");
+    old_epoch = epoch;
+    old_image = active_image;
+    read_reg(18'h30, old_target);
+    check(old_target == 0, "idle collision requires a distinct DVFS target");
+    write_reg(18'h18, 32'h1004);
+    read_reg(18'h18, value);
+    check((value & 32'h1004) == 0, "publication interrupt fixture did not clear");
+    @(negedge pclk);
+    psel = 1;
+    penable = 0;
+    req = '{address: dvfs_go ? 18'h30 : 18'h20, write: 1'b1,
+            data: dvfs_go ? 32'h101 : 32'h1, strobe: 4'hf, protection: 3'b101};
+    @(negedge pclk);
+    penable = 1;
+    ack[dvfs_go] = '{sequence_number: old_epoch, boot_epoch: cfg_boot,
+                     phase: LPDDR5_MC_CONFIG_COMMIT, accepted: 1'b1};
+    ack_valid = dvfs_go ? 2'b10 : 2'b01;
+    #1;
+    check(pready && ack_ready[dvfs_go], "GO and duplicate COMMIT did not coincide");
+    access_error = rsp.error;
+    @(negedge pclk);
+    psel = 0;
+    penable = 0;
+    ack_valid = 0;
+    // If the DUT wrongly launched a publication, let both channels answer
+    // it so the failure shows whether an epoch escaped the fault fence.
+    if (busy && !access_error) begin
+      wait(cfg[0].prepare || cfg[0].abort_request || !busy);
+      if (cfg[0].prepare) begin
+        send_ack(2'b11, LPDDR5_MC_CONFIG_PREPARE, cfg[0].epoch);
+        wait(cfg[0].commit || cfg[0].abort_request || !busy);
+        if (cfg[0].commit) send_ack(2'b11, LPDDR5_MC_CONFIG_COMMIT, cfg[0].epoch);
+      end
+    end
+    if (!access_error || busy || cfg_good || !fault || epoch != old_epoch)
+      $display("APB_IDLE_ACK_MISMATCH dvfs=%b error=%b busy=%b valid=%b fault=%b old=%0d current=%0d",
+               dvfs_go, access_error, busy, cfg_good, fault, old_epoch, epoch);
+    check(access_error && fault && !cfg_good && !busy && cfg_valid == 0,
+          "duplicate COMMIT failed to fence simultaneous GO");
+    check(epoch == old_epoch && active_image == old_image, "idle reply installed a new profile");
+    check_visible_profile(0, old_epoch);
+    read_reg(18'h30, value);
+    check(value == old_target, "rejected GO changed staging");
+    read_reg(18'h18, value);
+    check((value & 32'h1004) == 32'h1000, "idle reply must raise only the fault event");
+    write_reg(18'h18, 32'h1000);
+    check(fault && !cfg_good, "interrupt clear reopened the publication fence");
+    recover_publication_fault();
+    check(epoch == old_epoch + 1, "rejected GO consumed a sequence");
+    $display("APB_IDLE_ACK_PASS dvfs=%b rejected_at=%0d recovered=%0d",dvfs_go,old_epoch,epoch);
   endtask
 
   task automatic check_decline;
@@ -287,9 +366,12 @@ module apb_tb;
     repeat(5) @(negedge pclk);
     check(busy && !cfg_good && !fault && !cfg[0].commit && epoch == previous_epoch,
         "partial decline published or resumed admission");
+    check_visible_profile(1,previous_epoch);
     send_ack(2'b10, LPDDR5_MC_CONFIG_DECLINE, held_sequence, 0);
     check(cfg_good && !fault && !busy && epoch == previous_epoch && active_image == previous_image,
         "unanimous normal decline lost old profile");
+    check_visible_profile(1,previous_epoch);
+    $display("APB_PROFILE_DECLINE_PASS retained=%0d attempted=%0d",previous_epoch,declined_sequence);
     publish(7);
     check(epoch > declined_sequence, "declined publication sequence was reused");
 
@@ -346,7 +428,7 @@ module apb_tb;
     end
     repeat(3) @(negedge pclk);
     check(!(|status_ready), "reset must fence diagnostic consumption");
-    preset_n = 1;
+    preset_n = 1; cold_preset_n = 1;
     @(negedge pclk);
     check(global_ready && &status_ready && &ack_ready, "stream readiness");
     read_reg(0, read_data);
@@ -511,6 +593,27 @@ module apb_tb;
     write_reg(18'h30,2);publish(7,1);
     write_reg(18'h30,0);
     check_decline();
+    // A link fault accompanying the final COMMIT must beat publication.
+    held_sequence=epoch;
+    write_reg(18'h20,1);
+    wait(cfg[0].prepare);
+    send_ack(2'b11,LPDDR5_MC_CONFIG_PREPARE,cfg[0].epoch);
+    wait(cfg[0].commit);
+    send_ack(2'b01,LPDDR5_MC_CONFIG_COMMIT,cfg[0].epoch);
+    @(negedge pclk);
+    ack[1]='{sequence_number:cfg[1].epoch,boot_epoch:cfg_boot,phase:LPDDR5_MC_CONFIG_COMMIT,accepted:1};
+    ack_valid=2'b10;link_fault=1;
+    @(negedge pclk);
+    ack_valid=0;link_fault=0;
+    check(fault && busy && !cfg_good && epoch==held_sequence && cfg[0].abort_request,
+          "last COMMIT published despite simultaneous link fault");
+    check_visible_profile(0,held_sequence);
+    send_ack(2'b11,LPDDR5_MC_CONFIG_ABORT,cfg[0].epoch);
+    check(!busy && fault && !cfg_good,"link failure did not finish ABORT");
+    $display("APB_PROFILE_FAULT_PASS retained=%0d",epoch);
+    recover_publication_fault();
+    check_idle_ack_collision(0);
+    check_idle_ack_collision(1);
     check_skewed_negative(0);
     check_skewed_negative(1);
     for(int cause=0;cause<12;cause++) check_bad_abort_response(cause);
@@ -556,6 +659,18 @@ module apb_tb;
     repeat(2) @(negedge pclk);
     send_ack(2'b11, LPDDR5_MC_CONFIG_ABORT, held_sequence);
     check(!busy, "premature-ack abort did not settle");
+    // Preserve the allocator, but invalidate the active image on a warm reset.
+    @(negedge pclk); preset_n = 0;
+    repeat(2) @(negedge pclk); preset_n = 1;
+    @(negedge pclk);
+    check(epoch == 0 && !cfg_good && !busy && !fault, "warm reset retained publication");
+    cmd_ready = 0;
+    write_reg(18'h8, 1);
+    check(cmd_valid && cmd.sequence_number > held_sequence && cmd.sequence_number > last_command_sequence,
+          "common reset reused a publication or command sequence");
+    $display("APB_RETIRED_RESET_PASS prior=%0d fresh=%0d", held_sequence, cmd.sequence_number);
+    cmd_ready = 1;
+    repeat(2) @(negedge pclk);
     $display("APB_PASS checks=%0d commands=%0d", checks, command_count);
     $finish;
   end

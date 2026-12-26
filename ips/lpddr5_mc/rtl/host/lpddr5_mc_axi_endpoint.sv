@@ -10,10 +10,11 @@ module lpddr5_mc_axi_endpoint #(
   parameter int ADDRESS_BITS = 40,
   parameter int DEPTH = 64
 ) (
-  input logic axi_clk_i, axi_rst_ni, core_clk_i, core_rst_ni, core_link_rst_ni,
+  input logic axi_clk_i, axi_rst_ni, core_clk_i, core_rst_ni, core_link_rst_ni, cold_rst_ni,
   input logic core_enable_i, core_rearm_i, core_quiesce_request_i,
   input lpddr5_mc_host_pkg::lpddr5_mc_host_config_t core_cfg_i,
   output logic core_initialized_o, core_fault_o, core_settled_o, core_abort_settled_o, core_admission_idle_o, late_error_o,
+  output logic posted_late_toggle_o,
   output logic core_quiesce_ack_o,
   output logic core_transport_reset_ready_o,
   input logic awvalid_i, arvalid_i, wvalid_i,
@@ -56,18 +57,21 @@ module lpddr5_mc_axi_endpoint #(
   typedef struct packed {
     logic valid, retired, acknowledged, exposed;
     logic [15:0] generation;
-    logic [31:0] sequence_number;
+    logic [63:0] sequence_number;
     lpddr5_mc_axi_address_t address;
     logic [8:0] w_received, r_received;
     logic [1:0] error;
   } ledger_t;
   ledger_t writes [DEPTH], reads [DEPTH];
-  logic [15:0] w_generation [DEPTH], r_generation [DEPTH];
-  logic [31:0] sequence_q;
+  // High bits identify a private per-port allocation epoch. The low bits
+  // identify each AW/AR uniquely in that epoch, regardless of slot or ID.
+  logic [63:0] sequence_q;
+  logic epoch_ready, write_pending, b_feedback_pending, r_feedback_pending;
   // Validate the complete mailbox image before admission. Retain only the
   // source-side credit, mapping and identity fields; QoS/data-path policy is
   // owned by the common host engine.
   typedef struct packed {
+    logic posted;
     logic [1:0][7:0] read_limit, write_limit;
     logic [31:0] boot_epoch, config_epoch;
     lpddr5_mc_host_region_t [7:0] regions;
@@ -81,12 +85,14 @@ module lpddr5_mc_axi_endpoint #(
   (* ASYNC_REG = "TRUE" *) logic [1:0] quiesce_request_sync_q, quiesce_ack_sync_q;
   logic source_settled_q, source_abort_settled_q, source_admission_idle_q, source_quiesce_ack_q;
   logic axi_reset_n, source_link_reset_n, quiesce_reset_n;
+  logic previous_enable_q, admission_idle;
   logic [9:0] local_faults, remote_faults;
   logic [9:0] local_reset_ready, remote_reset_ready;
   // Other queue occupancies do not own address-import settlement. Their
   // owning payload/response protocols retain their separate drain contracts.
   logic [9:0] unused_pending;
-  assign unused_pending[2] = 0;
+  assign unused_pending[3:2] = 0;
+  assign unused_pending[8:7] = 0;
   logic operational, candidate_valid_q, candidate_sent_q, granted_q;
   logic [1:0] candidate_error_q;
   lpddr5_mc_axi_proposal_t candidate_q;
@@ -96,7 +102,7 @@ module lpddr5_mc_axi_endpoint #(
   logic lease_local_valid, lease_local_ready, lease_ack_local_valid, lease_ack_local_ready;
   logic revoke_active_q, lease_ack_pending_q, lease_frozen_q, request_pending_q;
   logic [63:0] owned_mask_q;
-  logic [31:0] lease_token_q;
+  logic [63:0] lease_token_q;
   lpddr5_mc_axi_lease_command_t lease_local, revoke_q;
   lpddr5_mc_axi_lease_ack_t lease_ack_q;
   lpddr5_mc_axi_proposal_t selected_address, acceptance;
@@ -175,6 +181,11 @@ module lpddr5_mc_axi_endpoint #(
       quiesce_ack_sync_q <= {quiesce_ack_sync_q[0],source_quiesce_ack_q};
     end
   end
+  // Observe two consecutive resolved samples. Stage zero of enable_sync_q
+  // drives only the second synchronizer stage.
+  assign admission_idle = !enable_sync_q[1] && !previous_enable_q
+    && !candidate_valid_q && !acceptance_pending && !request_pending_q
+    && !revoke_active_q && !lease_ack_pending_q && !lease_local_valid;
   // Only source flops drive control synchronizers. Registering the reductions
   // prevents a decode glitch when several ledger bits change at one edge.
   always_ff @(posedge axi_clk_i or negedge axi_reset_n) begin
@@ -183,8 +194,7 @@ module lpddr5_mc_axi_endpoint #(
     end else begin
       source_settled_q <= source_settled;
       source_abort_settled_q <= fault_q && source_settled;
-      source_admission_idle_q <= enable_sync_q == 0 && !candidate_valid_q && !acceptance_pending
-        && !request_pending_q && !revoke_active_q && !lease_ack_pending_q && !lease_local_valid;
+      source_admission_idle_q <= admission_idle;
     end
   end
   // A new disable generation needs a new acknowledgement even if an old idle
@@ -198,9 +208,7 @@ module lpddr5_mc_axi_endpoint #(
       quiesce_request_sync_q <= 0; source_quiesce_ack_q <= 0;
     end else begin
       quiesce_request_sync_q <= {quiesce_request_sync_q[0],core_quiesce_request_i};
-      if (enable_sync_q == 0 && !candidate_valid_q && !acceptance_pending && !request_pending_q
-          && !revoke_active_q && !lease_ack_pending_q && !lease_local_valid)
-        source_quiesce_ack_q <= quiesce_request_sync_q[1];
+      if (admission_idle) source_quiesce_ack_q <= quiesce_request_sync_q[1];
     end
   end
   assign core_settled_o = settled_sync_q[1];
@@ -220,8 +228,11 @@ module lpddr5_mc_axi_endpoint #(
     end
   end
   always_ff @(posedge axi_clk_i or negedge axi_reset_n) begin
-    if (!axi_reset_n) enable_sync_q <= 0;
-    else enable_sync_q <= {enable_sync_q[0],core_enable_i};
+    if (!axi_reset_n) begin enable_sync_q <= 0; previous_enable_q <= 1; end
+    else begin
+      enable_sync_q <= {enable_sync_q[0],core_enable_i};
+      previous_enable_q <= enable_sync_q[1];
+    end
   end
   assign fresh_epoch = !ever_epoch_q || recovery_config_q.boot_epoch > config_q.boot_epoch
     || (!fault_q && recovery_config_q.boot_epoch == config_q.boot_epoch
@@ -259,7 +270,7 @@ module lpddr5_mc_axi_endpoint #(
   `AXI_L2C(acceptances,2,lpddr5_mc_axi_proposal_t,2,accepted_local_valid,accepted_local_ready,acceptance,
     accepted_valid_o,accepted_ready_i,accepted_o,acceptance_pending)
   `AXI_L2C(write_data,3,lpddr5_mc_host_write_t,16,w_local_valid,w_local_ready,w_local,
-    core_wvalid_o,core_wready_i,core_w_o,unused_pending[3])
+    core_wvalid_o,core_wready_i,core_w_o,write_pending)
   `AXI_C2L(write_responses,4,lpddr5_mc_axi_b_packet_t,DEPTH,core_bvalid_i,core_bready_o,core_b_i,
     b_local_valid,b_local_ready,b_local)
   `AXI_C2L(read_responses,5,lpddr5_mc_axi_r_packet_t,DEPTH,core_rvalid_i,core_rready_o,core_r_i,
@@ -267,9 +278,9 @@ module lpddr5_mc_axi_endpoint #(
   `AXI_C2L(retirements,6,lpddr5_mc_host_response_event_t,DEPTH,core_retire_valid_i,core_retire_ready_o,core_retire_i,
     retire_local_valid,retire_local_ready,retire_local)
   `AXI_L2C(b_events,7,lpddr5_mc_host_response_event_t,DEPTH,b_event_local_valid,b_event_local_ready,b_event_local,
-    b_event_remote_valid,b_event_remote_ready,b_event_remote,unused_pending[7])
+    b_event_remote_valid,b_event_remote_ready,b_event_remote,b_feedback_pending)
   `AXI_L2C(r_events,8,lpddr5_mc_host_response_event_t,DEPTH,r_event_local_valid,r_event_local_ready,r_event_local,
-    r_event_remote_valid,r_event_remote_ready,r_event_remote,unused_pending[8])
+    r_event_remote_valid,r_event_remote_ready,r_event_remote,r_feedback_pending)
   `AXI_L2C(lease_acks,9,lpddr5_mc_axi_lease_ack_t,2,lease_ack_local_valid,lease_ack_local_ready,lease_ack_q,
     lease_ack_valid_o,lease_ack_ready_i,lease_ack_o,unused_pending[9])
 `undef AXI_L2C
@@ -279,8 +290,8 @@ module lpddr5_mc_axi_endpoint #(
     free_write = -1; free_read = -1; w_owner = -1; synthetic_b = -1; synthetic_r = -1;
     write_count = 0; read_count = 0; source_settled = !candidate_valid_q && !b_active_q && !r_active_q;
     for (int i=0;i<DEPTH;i++) begin
-      if (!writes[i].valid && free_write < 0 && w_generation[i] != 16'hffff) free_write = i;
-      if (!reads[i].valid && free_read < 0 && r_generation[i] != 16'hffff) free_read = i;
+      if (!writes[i].valid && free_write < 0) free_write = i;
+      if (!reads[i].valid && free_read < 0) free_read = i;
       if (writes[i].valid) begin
         write_count++;
         source_settled &= writes[i].acknowledged;
@@ -296,18 +307,28 @@ module lpddr5_mc_axi_endpoint #(
           synthetic_r = i;
       end
     end
+    // A retirement proves that the core has consumed the source handshake
+    // and completed integrity. Fence only new addresses at the boundary so
+    // outstanding W, R, B and CDC feedback can always finish. Publication
+    // witnesses include FIFO entries until the other clock consumes them.
+    revoke_drained = !b_active_q && !r_active_q && write_count == 0 && read_count == 0;
+    epoch_ready = sequence_q[15:0] != 0
+      || (revoke_drained && !acceptance_pending && !write_pending
+          && !b_event_pending_q && !r_event_pending_q
+          && !b_feedback_pending && !r_feedback_pending
+          && !b_local_valid && !r_local_valid && !retire_local_valid);
     selected_address = '0;
     selected_valid = 0;
     if (awvalid_i && free_write >= 0 && write_count < int'(config_q.write_limit[PORT_INDEX])) begin
       selected_address.address.axi = aw_i;
       selected_address.address.slot = 6'(free_write);
-      selected_address.address.generation = w_generation[free_write];
+      selected_address.address.generation = sequence_q[15:0];
       selected_address.write_access = 1;
       selected_valid = 1;
     end else if (arvalid_i && free_read >= 0 && read_count < int'(config_q.read_limit[PORT_INDEX])) begin
       selected_address.address.axi = ar_i;
       selected_address.address.slot = 6'(free_read);
-      selected_address.address.generation = r_generation[free_read];
+      selected_address.address.generation = sequence_q[15:0];
       selected_valid = 1;
     end
     selected_address.address.sequence_number = sequence_q;
@@ -321,12 +342,10 @@ module lpddr5_mc_axi_endpoint #(
     // response traffic keep draining until every old acceptance is retired.
     lease_local_ready = operational && !revoke_active_q && !lease_ack_pending_q;
     lease_ack_local_valid = operational && lease_ack_pending_q;
-    revoke_drained = !b_active_q && !r_active_q;
-    for (int i=0;i<DEPTH;i++) revoke_drained &= !writes[i].valid && !reads[i].valid;
     proposal_local_valid = candidate_valid_q && !candidate_sent_q && operational && enable_sync_q[1];
     acceptance = candidate_valid_q ? candidate_q : selected_address;
     acceptance_error = candidate_valid_q ? candidate_error_q : (selected_mapped ? 2'b00 : 2'b11);
-    accepted_local_valid = operational && sequence_q != 32'hffffffff
+    accepted_local_valid = operational && epoch_ready && sequence_q != '1
       && !(lease_local_valid && lease_local.revoke)
       && !lease_frozen_q
       && (candidate_valid_q ? (granted_q && (candidate_q.write_access ? awvalid_i : arvalid_i))
@@ -381,9 +400,35 @@ module lpddr5_mc_axi_endpoint #(
   assert property (@(posedge core_clk_i) disable iff (!core_initialized_o)
     lease_ack_valid_o && !lease_ack_ready_i |=> lease_ack_valid_o && $stable(lease_ack_o));
 
+  // This endpoint is the authority for B exposure, including a consumed B
+  // whose retirement has not crossed back. One posted-loss indication per
+  // abort survives local and operational resets, even with PCLK stopped.
+  // Only a new APB-driven recovery and publication can enable another epoch.
+  logic cold_axi_reset_n, exposed_okay, posted_loss_seen_q;
+  lpddr5_mc_reset_sync cold_axi_reset (
+    .clk_i(axi_clk_i),.arst_ni(cold_rst_ni),.rst_no(cold_axi_reset_n)
+  );
+  always_comb begin
+    exposed_okay = b_active_q && b_held_q.axi.response == 0;
+    // A completed entry stays valid for one cycle after local retirement.
+    // Its posted write is already safe if an abort arrives in that cycle.
+    for (int i=0;i<DEPTH;i++)
+      exposed_okay |= writes[i].valid && !writes[i].retired && writes[i].exposed && writes[i].error == 0;
+  end
+  always_ff @(posedge axi_clk_i or negedge cold_axi_reset_n) begin
+    if (!cold_axi_reset_n) begin
+      posted_late_toggle_o <= 0;
+      posted_loss_seen_q <= 0;
+    end else if (source_rearm) posted_loss_seen_q <= 0;
+    else if (epoch_valid_q && (|local_faults) && config_q.posted && exposed_okay && !posted_loss_seen_q) begin
+      posted_late_toggle_o <= ~posted_late_toggle_o;
+      posted_loss_seen_q <= 1;
+    end
+  end
+
   always_ff @(posedge axi_clk_i or negedge axi_reset_n) begin : ledger
     if (!axi_reset_n) begin
-      for (int i=0;i<DEPTH;i++) begin writes[i] <= '0; reads[i] <= '0; w_generation[i] <= 0; r_generation[i] <= 0; end
+      for (int i=0;i<DEPTH;i++) begin writes[i] <= '0; reads[i] <= '0; end
       config_q <= '0; epoch_valid_q <= 0; ever_epoch_q <= 0; fault_q <= 1; sequence_q <= 0; late_error_o <= 0;
       candidate_valid_q <= 0; candidate_sent_q <= 0; granted_q <= 0;
       candidate_q <= '0; candidate_error_q <= 0;
@@ -404,15 +449,12 @@ module lpddr5_mc_axi_endpoint #(
         b_event_pending_q <= 0; r_event_pending_q <= 0;
         for (int i=0;i<DEPTH;i++) begin
           if (writes[i].valid && writes[i].error == 0) writes[i].error <= 2'b10;
-          // This ledger can remain live after B was consumed while its real
-          // exposure/handshake feedback and retirement are crossing the link.
-          if (writes[i].valid && writes[i].exposed && writes[i].error == 0) late_error_o <= 1;
           if (reads[i].valid && reads[i].error == 0) reads[i].error <= 2'b10;
         end
-        if (b_active_q && b_held_q.axi.response == 0) late_error_o <= 1;
+        if (exposed_okay) late_error_o <= 1;
       end
       if (source_rearm) begin
-        config_q <= '{read_limit: recovery_config_q.read_limit, write_limit: recovery_config_q.write_limit,
+        config_q <= '{posted: recovery_config_q.posted, read_limit: recovery_config_q.read_limit, write_limit: recovery_config_q.write_limit,
           boot_epoch: recovery_config_q.boot_epoch, config_epoch: recovery_config_q.config_epoch,
           regions: recovery_config_q.regions};
         epoch_valid_q <= 1; ever_epoch_q <= 1; fault_q <= 0;
@@ -422,15 +464,15 @@ module lpddr5_mc_axi_endpoint #(
         b_event_pending_q <= 0; r_event_pending_q <= 0;
         if (!ever_epoch_q || recovery_config_q.boot_epoch > config_q.boot_epoch) begin
           sequence_q <= 0;
-          for (int i=0;i<DEPTH;i++) begin writes[i] <= '0; reads[i] <= '0; w_generation[i] <= 0; r_generation[i] <= 0; end
+          for (int i=0;i<DEPTH;i++) begin writes[i] <= '0; reads[i] <= '0; end
         end
       end
-      // Identity exhaustion is a recovery event, never silent wrap/reuse.
-      // A fresh boot epoch resets the counters only after real host settlement.
-      if (operational && enable_sync_q[1] && sequence_q == 32'hffffffff && (awvalid_i || arvalid_i))
+      // Only exhaustion of the full sequence requires a fresh boot.
+      // The next 16-bit generation can restart after per-port drain.
+      if (operational && enable_sync_q[1] && sequence_q == '1 && (awvalid_i || arvalid_i))
         fault_q <= 1;
       if (operational && enable_sync_q[1] && !candidate_valid_q && selected_valid
-          && !selected_lease_hit && sequence_q != 32'hffffffff) begin
+          && !selected_lease_hit && epoch_ready && sequence_q != '1) begin
         candidate_q <= selected_address;
         candidate_valid_q <= 1; candidate_sent_q <= 0; granted_q <= 0;
         candidate_error_q <= selected_mapped ? 2'b00 : 2'b11;
@@ -441,7 +483,7 @@ module lpddr5_mc_axi_endpoint #(
       if (lease_ack_pending_q && lease_ack_local_ready) lease_ack_pending_q <= 0;
       if (lease_local_valid && lease_local_ready) begin
         if (lease_local.boot_epoch != config_q.boot_epoch || lease_local.config_epoch != config_q.config_epoch
-            || lease_token_q == 32'hffffffff || lease_local.token != lease_token_q+1) fault_q <= 1;
+            || lease_token_q == '1 || lease_local.token != lease_token_q+1) fault_q <= 1;
         else begin
           lease_token_q <= lease_local.token;
           if (lease_local.revoke) begin
@@ -500,14 +542,8 @@ module lpddr5_mc_axi_endpoint #(
         end
       end
       for (int i=0;i<DEPTH;i++) begin
-        if (writes[i].valid && writes[i].acknowledged && writes[i].retired) begin
-          writes[i].valid <= 0; w_generation[i] <= w_generation[i]+1;
-          if (w_generation[i] == 16'hfffe) fault_q <= 1;
-        end
-        if (reads[i].valid && reads[i].acknowledged && reads[i].retired) begin
-          reads[i].valid <= 0; r_generation[i] <= r_generation[i]+1;
-          if (r_generation[i] == 16'hfffe) fault_q <= 1;
-        end
+        if (writes[i].valid && writes[i].acknowledged && writes[i].retired) writes[i].valid <= 0;
+        if (reads[i].valid && reads[i].acknowledged && reads[i].retired) reads[i].valid <= 0;
       end
       if (b_event_pending_q && b_event_local_ready) b_event_pending_q <= 0;
       if (r_event_pending_q && r_event_local_ready) r_event_pending_q <= 0;

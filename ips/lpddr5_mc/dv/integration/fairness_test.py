@@ -85,17 +85,17 @@ class CombinedFairnessTests(unittest.TestCase):
         model = DramModel(profile)
         model.command(0, 1, activate(0, 0)[0])
         model.command(1, 1, activate(0, 0)[1])
-        model.command(15, 1, access(True, 32, 0, 0))
+        model.command(16, 1, access(True, 32, 0, 0))
         # WL9 + split span8 + one CK + tWR28 = 46 before PRE.
-        # tRP15 and tRCD15 then make the minimum WR-to-WR gap 76.
+        # tRP15 to ACT-1, one CK to ACT-2 and tRCD15 make the gap 77.
         with self.assertRaisesRegex(Violation, "PRE/REF recovery"):
-            copy.deepcopy(model).command(60, 1, maintenance("PRE", 0, False))
-        model.command(61, 1, maintenance("PRE", 0, False))
-        model.command(76, 1, activate(1, 0)[0])
-        model.command(77, 1, activate(1, 0)[1])
+            copy.deepcopy(model).command(61, 1, maintenance("PRE", 0, False))
+        model.command(62, 1, maintenance("PRE", 0, False))
+        model.command(77, 1, activate(1, 0)[0])
+        model.command(78, 1, activate(1, 0)[1])
         with self.assertRaisesRegex(Violation, "access without ready open row"):
-            copy.deepcopy(model).command(90, 1, access(True, 32, 0, 0))
-        self.assertIsNotNone(model.command(91, 1, access(True, 32, 0, 0)))
+            copy.deepcopy(model).command(92, 1, access(True, 32, 0, 0))
+        self.assertIsNotNone(model.command(93, 1, access(True, 32, 0, 0)))
 
     def test_explicit_mixed_gap_and_legacy_failure(self):
         """New mixed costs never reinterpret the original G64 counterexample."""

@@ -191,10 +191,10 @@
         {
           "name": "EVENTS",
           "lsb": 0,
-          "width": 16,
+          "width": 13,
           "access": "w1c",
           "unit": "integer",
-          "description": "events"
+          "description": "Sticky events 0 through 12. Write one to clear each selected event. A simultaneous event takes priority."
         }
       ]
     },
@@ -210,10 +210,10 @@
         {
           "name": "EVENTS",
           "lsb": 0,
-          "width": 16,
+          "width": 13,
           "access": "rw",
           "unit": "integer",
-          "description": "events"
+          "description": "Set a bit to enable its pending event on the level interrupt."
         }
       ]
     },
@@ -1438,7 +1438,7 @@
           "width": 16,
           "access": "rw",
           "unit": "age_ticks",
-          "description": "value"
+          "description": "Program 1 before the first commit. The reset value 256 fails publication."
         }
       ]
     },
@@ -1457,7 +1457,7 @@
           "width": 16,
           "access": "rw",
           "unit": "CK",
-          "description": "value"
+          "description": "Number of CK cycles per age tick. Zero fails publication."
         }
       ]
     },
@@ -1628,7 +1628,7 @@
           "width": 32,
           "access": "rw",
           "unit": "bytes",
-          "description": "value"
+          "description": "Staging storage only. This field has no effect on bandwidth enforcement."
         }
       ]
     },
@@ -1780,7 +1780,7 @@
           "width": 32,
           "access": "rw",
           "unit": "CK",
-          "description": "value"
+          "description": "Staging storage only. The selected PHY profile governs WCK idle behavior."
         }
       ]
     },
@@ -1818,7 +1818,7 @@
           "width": 32,
           "access": "rw",
           "unit": "ns",
-          "description": "value"
+          "description": "Staging storage only. This field leaves the MR4 polling interval unchanged."
         }
       ]
     },
@@ -1837,7 +1837,7 @@
           "width": 32,
           "access": "rw",
           "unit": "ns",
-          "description": "value"
+          "description": "Staging storage only. This field leaves the ZQ calibration interval unchanged."
         }
       ]
     },
@@ -2024,10 +2024,10 @@
         {
           "name": "VALUE",
           "lsb": 0,
-          "width": 32,
+          "width": 18,
           "access": "ro",
           "unit": "integer",
-          "description": "value"
+          "description": "Syndrome [8:0], correlated [9], uncorrectable [10], trusted [11], port [12], rank [13] and operation [17:14]."
         }
       ]
     },

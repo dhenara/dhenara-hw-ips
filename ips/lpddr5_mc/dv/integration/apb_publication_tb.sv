@@ -62,7 +62,7 @@ module apb_publication_tb;
   lpddr5_mc_apb #(.PUBLICATION_TIMEOUT(PUBLICATION_TIMEOUT)) apb (
     .pclk,.preset_n(rst_n),.cold_preset_n(rst_n),.psel_i(psel),.penable_i(penable),.request_i(apb_request),.pready_o(pready),.response_o(apb_response),
     .enabled_i(1'b0),.quiesced_i(1'b1),.host_settled_i(1'b1),.active_fsp_i(active_image[0][INDEX_DVFS][1:0]),
-    .link_fault_i(1'b0),.recovery_confirmed_i(1'b0),.global_status_valid_i(1'b1),.global_status_i(global_status),.global_status_ready_o(global_ready),
+    .posted_late_toggle_i('0), .link_fault_i(1'b0),.recovery_confirmed_i(1'b0),.global_status_valid_i(1'b1),.global_status_i(global_status),.global_status_ready_o(global_ready),
     .status_valid_i(2'b0),.status_i(zero_status),.status_ready_o(unused_status_ready),
     .config_valid_o(publication_valid),.config_ready_i(publication_ready),.config_o(publication),.config_image_o(config_image),.config_boot_epoch_o(config_boot),
     .config_ack_valid_i(a_ack_valid & allow_ack),.config_ack_i(observed_ack),.config_ack_ready_o(a_ack_ready),

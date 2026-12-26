@@ -35,7 +35,7 @@ module lpddr5_mc_backend #(
 );
   import lpddr5_mc_contract_pkg::*;
   import lpddr5_mc_channel_pkg::*;
-  logic physical_valid,physical_ready,result_valid,result_ready,adapter_drained,adapter_fault;
+  logic physical_valid,physical_ready,physical_split,result_valid,result_ready,adapter_drained,adapter_fault;
   lpddr5_mc_granule_t physical,launch;
   lpddr5_mc_channel_completion_t result_value,data_result,epoch_result;
   lpddr5_mc_channel_identity_t launch_identity;
@@ -102,14 +102,14 @@ module lpddr5_mc_backend #(
     .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.destructive_reset_i(destructive_reset_i),.admission_i(admission_i && !fault_i && !fault_o),
     .boot_epoch_i(config_i.boot_epoch),.config_epoch_i(config_i.config_epoch),.rank_count_i(config_i.profile.ranks),
     .request_valid_i(request_valid_i),.request_ready_o(request_ready_o),.request_i(request_i),
-    .physical_valid_o(physical_valid),.physical_ready_i(physical_ready),.physical_o(physical),
+    .physical_valid_o(physical_valid),.physical_split_o(physical_split),.physical_ready_i(physical_ready),.physical_o(physical),
     .result_valid_i(result_valid),.result_i(result_value),.result_ready_o(result_ready),
     .completion_valid_o(completion_valid_o),.completion_ready_i(completion_ready_i),.completion_o(completion_o),
     .drained_o(adapter_drained),.fault_o(adapter_fault),.stale_results_o(stale_results));
   lpddr5_mc_scheduler #(.QUEUE_DEPTH(DEPTH),.CHANNEL_INDEX(CHANNEL_INDEX)) scheduler (
     .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.abort_i(destructive_reset_i),.config_i(config_i),.admission_i(!fault_i && !fault_o),.issue_enable_i(issue_i && !block_issue),
     .command_enable_i(service_i && !register_owner_q && !fault_i && !fault_o),
-    .request_valid_i(physical_valid),.request_ready_o(physical_ready),.request_i(physical),
+    .request_valid_i(physical_valid),.request_split_i(physical_split),.request_ready_o(physical_ready),.request_i(physical),
     .launch_valid_o(launch_valid),.launch_ready_i(launch_ready),.launch_o(launch),.ca_o(scheduler_ca),.event_o(event_o),
     .sync_o(sync),.sync_write_o(sync_write),.sync_rank_o(sync_rank),.wck_disabled_i(wck_disabled_o),.wck_reusable_i(wck_reusable),.wck_rank_i(wck_rank),.wck_write_i(wck_write),
     .drained_o(scheduler_drained),.pair_pending_o(pair_pending),.fault_o(scheduler_fault),

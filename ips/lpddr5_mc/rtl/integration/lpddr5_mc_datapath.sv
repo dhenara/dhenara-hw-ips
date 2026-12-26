@@ -11,6 +11,7 @@ module lpddr5_mc_datapath #(
   output logic host_config_ready_o,
   input lpddr5_mc_host_pkg::lpddr5_mc_host_config_t host_config_i,
   output logic rearm_ready_o,initialized_o,host_config_valid_o,host_fault_o,host_settled_o,late_error_o,
+  output logic [PORTS-1:0] posted_late_toggle_o,
   output logic [31:0] stale_completions_o,
   input logic [PORTS-1:0] axi_clk_i,axi_rst_ni,
   input logic [PORTS-1:0] awvalid_i,arvalid_i,wvalid_i,
@@ -61,7 +62,7 @@ module lpddr5_mc_datapath #(
     .ID_BITS(ID_BITS),.ADDRESS_BITS(ADDRESS_BITS),.DEPTH(DEPTH)) host (
     .clk_i(clk_ck_i),.rst_ni,.cold_rst_ni,.enable_i,.fatal_i,.recover_i,
     .cfg_valid_i(host_config_valid_i),.cfg_ready_o(host_config_ready_o),.cfg_i(host_config_i),
-    .rearm_i,.rearm_ready_o,.initialized_o,.config_valid_o(host_config_valid_o),.fault_o(host_fault_o),.host_settled_o,.late_error_o,.stale_completions_o,
+    .rearm_i,.rearm_ready_o,.initialized_o,.config_valid_o(host_config_valid_o),.fault_o(host_fault_o),.host_settled_o,.late_error_o,.posted_late_toggle_o,.stale_completions_o,
     .axi_clk_i,.axi_rst_ni,.awvalid_i,.arvalid_i,.wvalid_i,.awready_o,.arready_o,.wready_o,.aw_i,.ar_i,.w_i,
     .bvalid_o,.rvalid_o,.bready_i,.rready_i,.b_o,.r_o,
     .request_valid_o(request_valid),.request_ready_i(request_ready),.request_o(requests),.request_boot_epoch_o(request_boot),.request_config_epoch_o(request_epoch),

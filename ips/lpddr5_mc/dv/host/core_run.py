@@ -170,6 +170,11 @@ def main() -> None:
             test_count = int(match.group(1)) if match else 0
             if test_count < (10 if args.compose_only else 24):
                 passed = False
+            if not args.compose_only:
+                witness = "BLOCKED_MERGE first_mask=1 second_mask=0000000000000004 prior_incomplete=1"
+                if result.stdout.splitlines().count(witness) != 1:
+                    print("Expected one byte-2 issue while the earlier byte-0 write remained outstanding")
+                    passed = False
         if result.returncode:
             passed = False
             break

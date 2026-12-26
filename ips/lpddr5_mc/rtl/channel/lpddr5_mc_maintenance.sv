@@ -1,7 +1,7 @@
 // CK-rate retention and paired-bank RFM owner. Issued maintenance, not queue
 // removal or an elapsed timer, discharges a refresh/counter obligation.
 module lpddr5_mc_maintenance (
-  input logic clk_ck_i, rst_ni, destructive_reset_i, start_i,
+  input logic clk_ck_i, rst_ni, cold_rst_ni, destructive_reset_i, start_i,
   input logic pins_idle_i,
   input lpddr5_mc_channel_pkg::lpddr5_mc_profile_t profile_i,
   input logic per_bank_i,
@@ -17,7 +17,7 @@ module lpddr5_mc_maintenance (
   output logic request_rank_o, request_rfm_o, request_all_o,
   output logic [2:0] request_pair_o,
   output logic [1:0][7:0] activate_allowed_o,
-  output logic urgent_o, fault_o, extra_pending_o,
+  output logic urgent_o, fault_o, recovery_required_o, extra_pending_o,
   output logic [31:0] refresh_budget_o,
   output logic [1:0][31:0] rank_refresh_budget_o,
   output logic [1:0] external_refresh_recovered_o,
@@ -29,7 +29,7 @@ module lpddr5_mc_maintenance (
   output logic [31:0] diagnostic_o
 );
   import lpddr5_mc_channel_pkg::*;
-  logic running_q,poll_refresh_q,mr4_pending_q,zq_pending_q;
+  logic running_q,history_valid_q,poll_refresh_q,mr4_pending_q,zq_pending_q;
   logic [63:0] ck_q, last_refresh_q[2], last_pair_q[2], thermal_deadline_q, last_mr4_q, last_zq_q;
   logic [63:0] external_recovery_q[2];
   logic [31:0] raa_q[2][8];
@@ -168,19 +168,31 @@ module lpddr5_mc_maintenance (
     request_valid_o=pending_q && running_q && !fault_o;
     request_rank_o=pending_rank_q; request_rfm_o=pending_rfm_q; request_all_o=pending_all_q; request_pair_o=pending_pair_q;
   end
+  // A reset can stop a healthy engine. Report that interlock separately
+  // from retention loss so it cannot create a spurious maintenance IRQ.
+  assign recovery_required_o=history_valid_q && !running_q;
+  // Stop issuing immediately on common reset. The old profile is gone,
+  // so its pending work may neither run nor restart before destruction.
   always_ff @(posedge clk_ck_i or negedge rst_ni) begin
-    if(!rst_ni) begin
-      ck_q<=0; running_q<=0; poll_refresh_q<=0; mr4_pending_q<=0; zq_pending_q<=0;
+    if(!rst_ni) running_q<=0;
+    else if(destructive_reset_i) running_q<=0;
+    else if(start_i && !history_valid_q && !fault_o) running_q<=1;
+  end
+  // Keep the old counters, timestamps, thermal state and obligations while
+  // the host settles. Only cold startup or confirmed destruction retires them.
+  always_ff @(posedge clk_ck_i or negedge cold_rst_ni) begin
+    if(!cold_rst_ni) begin
+      ck_q<=0; history_valid_q<=0; poll_refresh_q<=0; mr4_pending_q<=0; zq_pending_q<=0;
       self_refresh_q<=0; extra_q<=0; thermal_debt_q<=0;all_bank_round_q<=0;
       pending_q<=0; pending_rank_q<=0; pending_rfm_q<=0; pending_all_q<=1; pending_pair_q<=0; pending_extra_q<=0;
       thermal_o<=9; thermal_deadline_q<=0; fault_o<=0; diagnostic_o<=0; last_mr4_q<=0; last_zq_q<=0;
       for(int r=0;r<2;r++) begin external_recovery_q[r]<=0; last_refresh_q[r]<=0; last_pair_q[r]<=0; next_pair_q[r]<=0; for(int p=0;p<8;p++) raa_q[r][p]<=0; end
     end else if(destructive_reset_i) begin
-      running_q<=0; poll_refresh_q<=0; mr4_pending_q<=0; zq_pending_q<=0;
+      history_valid_q<=0; poll_refresh_q<=0; mr4_pending_q<=0; zq_pending_q<=0;
       self_refresh_q<=0; extra_q<=0; thermal_debt_q<=0;all_bank_round_q<=0; pending_q<=0;
       thermal_o<=9; thermal_deadline_q<=0; fault_o<=0; last_mr4_q<=ck_q; last_zq_q<=ck_q;
       for(int r=0;r<2;r++) begin external_recovery_q[r]<=0; last_refresh_q[r]<=ck_q; last_pair_q[r]<=ck_q; next_pair_q[r]<=0; for(int p=0;p<8;p++) raa_q[r][p]<=0; end
-    end else begin
+    end else if(!history_valid_q || running_q) begin
       ck_q<=ck_q+1;
       // RFM execution removes the debt that enlarged the polling lead. Keep
       // the resulting request until its own completion, rather than retracting
@@ -189,8 +201,8 @@ module lpddr5_mc_maintenance (
       if(zq_done_i) zq_pending_q<=0; else if(zq_request_o) zq_pending_q<=1;
       if(!mr4_request_o) poll_refresh_q<=0;
       else if(poll_refresh_needed) poll_refresh_q<=1;
-      if(start_i && !running_q && !fault_o) begin
-        running_q<=1; last_mr4_q<=ck_q; last_zq_q<=ck_q;
+      if(start_i && !history_valid_q && !fault_o) begin
+        history_valid_q<=1; last_mr4_q<=ck_q; last_zq_q<=ck_q;
         for(int r=0;r<2;r++) begin last_refresh_q[r]<=ck_q; last_pair_q[r]<=ck_q; end
       end
       if(running_q && !fault_o) begin

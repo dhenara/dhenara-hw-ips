@@ -51,6 +51,7 @@ module lpddr5_mc_data #(
   logic [5:0] dmi_checks;
 
   logic unused_payload;
+  link_result_t done_decoded;
   assign unused_payload = ^{profile_i,launch_i,done_decoded.syndrome};
 
   assign ratio=int'(profile_i.ratio);
@@ -215,7 +216,6 @@ module lpddr5_mc_data #(
   int done_words;
   logic [127:0] done_group_data;
   logic [8:0] done_group_checks;
-  link_result_t done_decoded;
   always_comb begin
     free_found=0; free_slot=0; drained_o=1;
     for(int s=0;s<DEPTH;s++) begin

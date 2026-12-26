@@ -3,6 +3,7 @@
 // Real host assembly, independent byte memory, and actual source handshakes.
 module lpddr5_mc_host_assembly_tb;
   import lpddr5_mc_contract_pkg::*;
+  logic [1:0] posted_late_toggle;
   import lpddr5_mc_host_pkg::*;
   /* verilator lint_off SYNCASYNCNET */
   logic clk=0, rst_n=0, enable=0, fatal=0, recover=0, cfg_valid=0, cfg_ready;
@@ -44,7 +45,7 @@ module lpddr5_mc_host_assembly_tb;
     .clk_i(clk),.rst_ni(rst_n),.cold_rst_ni(rst_n || (|axi_rst_n)),.enable_i(enable),.fatal_i(fatal),.recover_i(recover),
     .cfg_valid_i(cfg_valid),.cfg_ready_o(cfg_ready),.cfg_i(cfg),.rearm_i(rearm),
     .rearm_ready_o(rearm_ready),.initialized_o(initialized),.config_valid_o(config_valid),
-    .fault_o(fault),.host_settled_o(settled),.late_error_o(late_error),.stale_completions_o(stale),
+    .fault_o(fault),.host_settled_o(settled),.late_error_o(late_error),.posted_late_toggle_o(posted_late_toggle),.stale_completions_o(stale),
     .axi_clk_i(axi_clk),.axi_rst_ni(axi_rst_n),.awvalid_i(awvalid),.arvalid_i(arvalid),.wvalid_i(wvalid),
     .awready_o(awready),.arready_o(arready),.wready_o(wready),.aw_i(aw),.ar_i(ar),.w_i(wd),
     .bvalid_o(bvalid),.rvalid_o(rvalid),.bready_i(bready),.rready_i(rready),.b_o(b),.r_o(r),
@@ -213,7 +214,7 @@ module lpddr5_mc_host_assembly_tb;
     aw='0;ar='0;wd='0;cfg='0;completion='0;pending='0;pending_boot=0;pending_config=0;
     for(int i=0;i<65536;i++)begin memory[i]=0;expected[i]=0;end
     for(int p=0;p<2;p++)begin b_count[p]=0;r_count[p]=0;end
-    cfg.boot_epoch=1;cfg.config_epoch=1;cfg.granule64=1;
+    cfg.boot_epoch=1;cfg.config_epoch=1;cfg.granule64=1;cfg.posted=1;
     cfg.read_limit='{default:16};cfg.write_limit='{default:16};
     cfg.regions[0].enable=1;cfg.regions[0].size=1<<20;
     for(int i=0;i<40;i++)cfg.regions[0].permutation[i]=6'(i);
@@ -245,18 +246,18 @@ module lpddr5_mc_host_assembly_tb;
     recover_host();tests++;stage=3;
     // Actual B may handshake while its exposure/handshake feedback has not
     // reached a stopped common clock. The surviving ledger owns late errors.
-    assert(!late_error)else $fatal(1,"unexposed error incorrectly reported late");
+    assert(!late_error && posted_late_toggle==0)else $fatal(1,"unexposed error incorrectly reported late");
     bready[0]=0;send_aw(0,11,14336,4);send_w(0,14336,4);
     while(!bvalid[0])@(negedge clk0);
     @(negedge clk);run_host=0;
     source_negedge(0);before_b=b_count[0];bready[0]=1;while(b_count[0]==before_b)@(negedge clk0);
     fatal=1;repeat(8)@(negedge clk0);
-    assert(late_error)else $fatal(1,"consumed OKAY lost late fault during feedback crossing");
+    assert(late_error && posted_late_toggle==1)else $fatal(1,"consumed OKAY lost late fault during feedback crossing");
     run_host=1;recover_host();tests++;
     bready[0]=0;send_aw(0,6,16384,4);send_w(0,16384,4);
     while(!bvalid[0])@(negedge clk0);held=b[0];assert(held.response==0)else $fatal(1,"clean B failed");
     fatal=1;repeat(20)@(negedge clk0);
-    assert(bvalid[0]&&b[0]==held&&late_error&&!settled)else $fatal(1,"exposed B abort stability/late error");
+    assert(bvalid[0]&&b[0]==held&&late_error&&posted_late_toggle==0&&!settled)else $fatal(1,"exposed B abort stability/late error");
     before_b=b_count[0];bready[0]=1;while(b_count[0]==before_b)@(negedge clk0);
     recover_host();tests++;stage=4;
     // A peer AXI reset may discard that peer's ledger, but port zero survives.

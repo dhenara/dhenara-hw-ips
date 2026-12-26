@@ -3,6 +3,7 @@
 // Source handshakes define this oracle. No lease mask or import order seeds it.
 module lpddr5_mc_host_lease_tb #(parameter bit COMPOSE_ONLY=0);
   import lpddr5_mc_contract_pkg::*;
+  logic [1:0] unused_posted_late_toggle;
   import lpddr5_mc_host_pkg::*;
   import lpddr5_mc_axi_pkg::*;
   localparam int MAX_TRANSACTIONS=256, BUS_BYTES=16;
@@ -63,7 +64,7 @@ module lpddr5_mc_host_lease_tb #(parameter bit COMPOSE_ONLY=0);
     .clk_i(clk),.rst_ni(rst_n),.cold_rst_ni(rst_n || (|axi_rst_n)),.enable_i(enable),.fatal_i(fatal),.recover_i(recover),
     .cfg_valid_i(cfg_valid),.cfg_ready_o(cfg_ready),.cfg_i(cfg),.rearm_i(rearm),
     .rearm_ready_o(rearm_ready),.initialized_o(initialized),.config_valid_o(config_valid),
-    .fault_o(fault),.host_settled_o(settled),.late_error_o(late_error),.stale_completions_o(stale),
+    .fault_o(fault),.host_settled_o(settled),.late_error_o(late_error),.posted_late_toggle_o(unused_posted_late_toggle),.stale_completions_o(stale),
     .axi_clk_i(axi_clk),.axi_rst_ni(axi_rst_n),.awvalid_i(awvalid),.arvalid_i(arvalid),.wvalid_i(wvalid),
     .awready_o(awready),.arready_o(arready),.wready_o(wready),.aw_i(aw),.ar_i(ar),.w_i(wd),
     .bvalid_o(bvalid),.rvalid_o(rvalid),.bready_i(bready),.rready_i(rready),.b_o(b),.r_o(r),
@@ -181,7 +182,7 @@ module lpddr5_mc_host_lease_tb #(parameter bit COMPOSE_ONLY=0);
               observed[i].r_seen!=int'(observed[i].address.len)+1)
             $fatal(1,"revoke ACK preceded a real source response handshake");
         end
-        if(dut.bridge.ports[p].endpoint.lease_ack_q.accepted_next_sequence!=32'(next_sequence))
+        if(dut.bridge.ports[p].endpoint.lease_ack_q.accepted_next_sequence!=64'(next_sequence))
           $fatal(1,"revoke ACK did not freeze the actual source acceptance watermark");
       end
       if(wvalid[p]&&wready[p])begin
@@ -528,7 +529,7 @@ module lpddr5_mc_host_lease_tb #(parameter bit COMPOSE_ONLY=0);
   endtask
   task automatic stale_command_case;
     int before_accepted;
-    logic [31:0] old_token;
+    logic [63:0] old_token;
     logic [63:0] old_rights;
     before_accepted=accepted;
     source_neg(0);ar[0]=address(210,'h1180,1);arvalid[0]=1;
@@ -567,7 +568,7 @@ module lpddr5_mc_host_lease_tb #(parameter bit COMPOSE_ONLY=0);
       begin
         do @(negedge clk);while(!dut.bridge.lease_ack_valid[0]||!dut.bridge.lease_ack_ready[0]);
         old_rights=dut.bridge.owner_mask_q[0];inject_ack=1;
-        force dut.bridge.lease_acks[0].command.token=32'h0;
+        force dut.bridge.lease_acks[0].command.token=64'h0;
         #0.001;
         if(dut.bridge.lease_acks[0].command==dut.bridge.expected_command_q[0])
           $fatal(1,"stale ACK injection did not reach actual sampled payload");

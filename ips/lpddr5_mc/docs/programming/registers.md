@@ -10,8 +10,8 @@ Shared addresses are absolute. Channel offsets add `0x10000 + channel * 0x10000`
 | CONFIG | shared / 0x0004 | 0x00000000 | none | constant / none | PORTS (0:4 ro integer): ports; CHANNELS (4:4 ro integer): channels; RANKS (8:4 ro integer): ranks; AXI_BYTES (12:6 ro integer): axi bytes |
 | CONTROL | shared / 0x0008 | 0x00000000 | none | software / mailbox | ENABLE (0:1 w1s integer): enable; QUIESCE (1:1 w1s integer): quiesce; INIT (2:1 w1s integer): init; RECOVER_DESTRUCTIVE (3:1 w1s integer): recover destructive; BROADCAST (4:1 rw integer): broadcast |
 | STATUS | shared / 0x000c | 0x00000000 | none | hardware / snapshot | PROFILE_VALID (0:1 ro integer): profile valid; TRAIN_DONE (1:1 ro integer): train done; QUIESCED (2:1 ro integer): quiesced; TRUSTED (3:1 ro integer): trusted; FAULT (4:1 ro integer): fault; STATE (8:4 ro integer): state |
-| IRQ_STATUS | shared / 0x0018 | 0x00000000 | none | hardware_set_software_clear / sticky_set_dominates | EVENTS (0:16 w1c integer): events |
-| IRQ_MASK | shared / 0x001c | 0x00000000 | none | software / mailbox | EVENTS (0:16 rw integer): events |
+| IRQ_STATUS | shared / 0x0018 | 0x00000000 | none | hardware_set_software_clear / sticky_set_dominates | EVENTS (0:13 w1c integer): Sticky events 0 through 12. Write one to clear each selected event. A simultaneous event takes priority. |
+| IRQ_MASK | shared / 0x001c | 0x00000000 | none | software / mailbox | EVENTS (0:13 rw integer): Set a bit to enable its pending event on the level interrupt. |
 | CONFIG_COMMIT | shared / 0x0020 | 0x00000000 | quiesced | software / mailbox | GO (0:1 w1s integer): go |
 | CONFIG_EPOCH | shared / 0x0024 | 0x00000000 | none | hardware / snapshot | EPOCH (0:32 ro integer): epoch |
 | MODE | shared / 0x0028 | 0x00000101 | disabled | software / snapshot | BURST64 (0:1 rw integer): burst64; INLINE_ECC (1:1 rw integer): inline ecc; LINK_READ (2:1 rw integer): link read; LINK_WRITE (3:1 rw integer): link write; POSTED_B (4:1 rw integer): posted b; SERVICE_DIV (8:3 rw integer): service div |
@@ -62,8 +62,8 @@ Shared addresses are absolute. Channel offsets add `0x10000 + channel * 0x10000`
 | REGION_7_MAP | shared / 0x01f0 | 0x00000000 | disabled | software / snapshot | VALUE (0:1 rw integer): 0 linear, 1 explicit 40-entry bit permutation; preserve byte/granule bits |
 | SCHED_RD_AGE | channel / 0x0000 | 0x00000400 | quiesced | software / snapshot | VALUE (0:16 rw age_ticks): value |
 | SCHED_WR_AGE | channel / 0x0004 | 0x00001000 | quiesced | software / snapshot | VALUE (0:16 rw age_ticks): value |
-| AGE_STEP | channel / 0x0008 | 0x00000100 | quiesced | software / snapshot | VALUE (0:16 rw age_ticks): value |
-| AGE_TICK_DIV | channel / 0x000c | 0x00000010 | quiesced | software / snapshot | VALUE (0:16 rw CK): value |
+| AGE_STEP | channel / 0x0008 | 0x00000100 | quiesced | software / snapshot | VALUE (0:16 rw age_ticks): Program 1 before the first commit. The reset value 256 fails publication. |
+| AGE_TICK_DIV | channel / 0x000c | 0x00000010 | quiesced | software / snapshot | VALUE (0:16 rw CK): Number of CK cycles per age tick. Zero fails publication. |
 | WR_HIGH | channel / 0x0010 | 0x00000030 | quiesced | software / snapshot | VALUE (0:7 rw entries): value |
 | WR_LOW | channel / 0x0014 | 0x00000010 | quiesced | software / snapshot | VALUE (0:7 rw entries): value |
 | RD_BATCH_MIN | channel / 0x0018 | 0x00000008 | quiesced | software / snapshot | VALUE (0:8 rw granules): value |
@@ -72,7 +72,7 @@ Shared addresses are absolute. Channel offsets add `0x10000 + channel * 0x10000`
 | HIT_CAP | channel / 0x0024 | 0x00000010 | quiesced | software / snapshot | VALUE (0:16 rw granules): value |
 | PAGE_IDLE | channel / 0x0028 | 0x00000100 | quiesced | software / snapshot | VALUE (0:32 rw CK): value |
 | BW_WINDOW | channel / 0x0040 | 0x00000100 | quiesced | software / snapshot | VALUE (0:32 rw CK): value |
-| BW_BURST | channel / 0x0044 | 0x00000400 | quiesced | software / snapshot | VALUE (0:32 rw bytes): value |
+| BW_BURST | channel / 0x0044 | 0x00000400 | quiesced | software / snapshot | VALUE (0:32 rw bytes): Staging storage only. This field has no effect on bandwidth enforcement. |
 | RD_CAP | channel / 0x0048 | 0x00000000 | quiesced | software / snapshot | VALUE (0:32 rw bytes_per_window): value |
 | WR_CAP | channel / 0x004c | 0x00000000 | quiesced | software / snapshot | VALUE (0:32 rw bytes_per_window): value |
 | RD_WEIGHT | channel / 0x0050 | 0x00000001 | quiesced | software / snapshot | VALUE (0:16 rw weight): value |
@@ -80,10 +80,10 @@ Shared addresses are absolute. Channel offsets add `0x10000 + channel * 0x10000`
 | BW_MODE | channel / 0x0058 | 0x00000000 | quiesced | software / snapshot | VALUE (0:2 rw enum): value |
 | PD_IDLE | channel / 0x0080 | 0x00000100 | quiesced | software / snapshot | VALUE (0:32 rw CK): value |
 | SR_IDLE | channel / 0x0084 | 0x00010000 | quiesced | software / snapshot | VALUE (0:32 rw CK): value |
-| WCK_IDLE | channel / 0x0088 | 0x00000040 | quiesced | software / snapshot | VALUE (0:32 rw CK): value |
+| WCK_IDLE | channel / 0x0088 | 0x00000040 | quiesced | software / snapshot | VALUE (0:32 rw CK): Staging storage only. The selected PHY profile governs WCK idle behavior. |
 | PM_REQUEST | channel / 0x008c | 0x00000000 | quiesced | software / snapshot | VALUE (0:4 rw enum): value |
-| TEMP_POLL | channel / 0x0090 | 0x000f4240 | quiesced | software / snapshot | VALUE (0:32 rw ns): value |
-| ZQ_INTERVAL | channel / 0x0094 | 0x000f4240 | quiesced | software / snapshot | VALUE (0:32 rw ns): value |
+| TEMP_POLL | channel / 0x0090 | 0x000f4240 | quiesced | software / snapshot | VALUE (0:32 rw ns): Staging storage only. This field leaves the MR4 polling interval unchanged. |
+| ZQ_INTERVAL | channel / 0x0094 | 0x000f4240 | quiesced | software / snapshot | VALUE (0:32 rw ns): Staging storage only. This field leaves the ZQ calibration interval unchanged. |
 | DEVICE_MR8 | channel / 0x0200 | 0x00000000 | none | hardware / snapshot | VALUE (0:8 ro integer): value |
 | DEVICE_MR27 | channel / 0x0204 | 0x00000000 | none | hardware / snapshot | VALUE (0:8 ro integer): value |
 | DEVICE_MR57 | channel / 0x0208 | 0x00000000 | none | hardware / snapshot | VALUE (0:8 ro integer): value |
@@ -93,7 +93,7 @@ Shared addresses are absolute. Channel offsets add `0x10000 + channel * 0x10000`
 | ERROR_AXI_ID | channel / 0x0248 | 0x00000000 | none | hardware / snapshot | VALUE (0:16 ro integer): value |
 | ERROR_TAG_LO | channel / 0x024c | 0x00000000 | none | hardware / snapshot | VALUE (0:32 ro integer): value |
 | ERROR_TAG_HI | channel / 0x0250 | 0x00000000 | none | hardware / snapshot | VALUE (0:32 ro integer): value |
-| ERROR_INFO | channel / 0x0254 | 0x00000000 | none | hardware / snapshot | VALUE (0:32 ro integer): value |
+| ERROR_INFO | channel / 0x0254 | 0x00000000 | none | hardware / snapshot | VALUE (0:18 ro integer): Syndrome [8:0], correlated [9], uncorrectable [10], trusted [11], port [12], rank [13] and operation [17:14]. |
 | CE_COUNT | channel / 0x0258 | 0x00000000 | none | hardware / snapshot | VALUE (0:32 ro integer): value |
 | UE_COUNT | channel / 0x025c | 0x00000000 | none | hardware / snapshot | VALUE (0:32 ro integer): value |
 | PERF_SNAPSHOT | channel / 0x0280 | 0x00000000 | none | software / mailbox | GO (0:1 w1s integer): go |

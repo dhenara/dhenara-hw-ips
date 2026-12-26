@@ -6,7 +6,10 @@ module lpddr5_mc_inline_tb;
   logic completion_valid,completion_ready=0,drained,fault,corrected,uncorrectable;
   lpddr5_mc_granule_t request,physical;
   lpddr5_mc_channel_completion_t result_value,completion;
-  logic [511:0] memory_data, memory_check, expected;
+  // Two lines on each rank share that rank's first physical check line.
+  logic [1:0][1:0][511:0] memory_data;
+  logic [1:0][511:0] memory_check;
+  logic [511:0] expected;
   int writes,read_count,fail_write;
   logic physical_data_done;
   logic unused_debug;
@@ -24,23 +27,31 @@ module lpddr5_mc_inline_tb;
     logic [30:0] offset_value;
     offset_value={1'b0,physical.row[14:0],physical.bank_group,physical.bank,physical.column[5:0],5'b0};
     is_check=offset_value>=31'((1073741824/576)*512);
-    assert(offset_value==(is_check ? 31'((1073741824/576)*512) : 31'd0)) else $fatal(1,"reserved mapping");
+    assert(physical.rank_index==request.rank_index &&
+      offset_value==(is_check ? 31'((1073741824/576)*512) : request.column[1] ? 31'd64 : 31'd0))
+      else $fatal(1,"reserved mapping or rank");
     if(!is_check && physical.is_write==request.is_write) physical_data_done=1;
     result_value='0; result_value.identity.tag=physical.tag; result_value.identity.boot_epoch=1; result_value.identity.config_epoch=9;
     result_value.is_write=physical.is_write; result_value.physical_done=1; result_value.integrity_done=1;
     if (physical.is_write) begin
       writes++;
       if (writes==fail_write) result_value.failed=1;
-      else if (is_check) memory_check=physical.data; else memory_data=physical.data;
-    end else begin read_count++; result_value.data=is_check ? memory_check : memory_data; end
+      else if (is_check) memory_check[physical.rank_index]=physical.data;
+      else memory_data[physical.rank_index][offset_value[6]]=physical.data;
+    end else begin
+      read_count++;
+      result_value.data=is_check ? memory_check[physical.rank_index] : memory_data[physical.rank_index][offset_value[6]];
+    end
     tick(); result_valid=1;
     #1; assert(result_ready) else $fatal(1,"physical tracking");
     tick(); result_valid=0;
   endtask
-  task automatic transact(input logic write_value,bl64,input logic [63:0] mask_value,input logic [511:0] data_value,input logic failed_value,upper_half=0,corrected_value=0);
+  task automatic transact(input logic write_value,bl64,input logic [63:0] mask_value,input logic [511:0] data_value,input logic failed_value,
+      upper_half=0,corrected_value=0,rank_value=0,line_value=0,expect_fault=0);
     lpddr5_mc_channel_completion_t held;
     physical_data_done=0;
-    request='0; request.column=upper_half ? 12'd1 : 12'd0; request.tag=64'(writes)+64'(read_count)+64'd1; request.generation=3;
+    request='0; request.rank_index=rank_value; request.column={10'd0,line_value,upper_half};
+    request.tag=64'(writes)+64'(read_count)+64'd1; request.generation=3;
     request.is_write=write_value; request.is_64_bytes=bl64; request.byte_enable=mask_value; request.data=data_value;
     request_valid=1; #1; assert(request_ready) else $fatal(1,"missing request credit"); tick(); request_valid=0;
     for (int i=0;i<100;i++) begin
@@ -56,7 +67,9 @@ module lpddr5_mc_inline_tb;
     held=completion;
     repeat(3) begin tick(); assert(completion_valid && completion==held && !drained && !request_ready) else $fatal(1,"lock through response stall"); end
     completion_ready=1; tick(); completion_ready=0;
-    assert(drained && !fault) else $fatal(1,"inline drain");
+    assert(drained && fault==expect_fault && request_ready==!expect_fault)
+      else $fatal(1,"inline drain rank=%0d line=%0d writes=%0d fault=%0b expected=%0b",
+                  rank_value,line_value,writes,fault,expect_fault);
   endtask
   task automatic scrub_with_waiting_rewrite;
     lpddr5_mc_granule_t first_request,held_physical;
@@ -85,11 +98,11 @@ module lpddr5_mc_inline_tb;
     end
     assert(serviced==4 && completion_valid && !completion.failed && completion.corrected
       && !completion.is_write && completion.identity.tag==first_request.tag
-      && completion.data==expected && memory_data==expected)
+      && completion.data==expected && memory_data[0][0]==expected)
       else $fatal(1,"older correction must commit before younger rewrite");
     repeat(3) begin
       tick();assert(completion_valid && completion.identity.tag==first_request.tag
-        && completion.data==expected && !request_ready && memory_data==expected)
+        && completion.data==expected && !request_ready && memory_data[0][0]==expected)
         else $fatal(1,"scrub response/lock lost to waiting rewrite");
     end
     completion_ready=1;tick();completion_ready=0;
@@ -103,12 +116,52 @@ module lpddr5_mc_inline_tb;
     end
     assert(completion_valid && !completion.failed && !completion.corrected
       && completion.is_write && completion.identity.tag==first_request.tag+1
-      && memory_data==newer_data) else $fatal(1,"younger rewrite lost to stale scrub");
+      && memory_data[0][0]==newer_data) else $fatal(1,"younger rewrite lost to stale scrub");
     completion_ready=1;tick();completion_ready=0;expected=newer_data;
     assert(drained && !fault) else $fatal(1,"scrub/rewrite race drain");
     transact(0,1,0,0,0);
     $display("INLINE_SCRUB_REWRITE_RACE_PASS physical_stalls=12 response_stalls=3");
   endtask
+  task automatic fail_pair(input logic rank_value,line_value,fail_check,expect_fault=0);
+    // Rewrite the same data so an ECC mismatch cannot stand in for poison.
+    fail_write=writes+(fail_check ? 2 : 1);
+    transact(1,1,'1,expected,1,0,0,rank_value,line_value,expect_fault);
+    assert(writes==fail_write) else $fatal(1,"did not reach selected physical write");
+    fail_write=-1;
+  endtask
+
+  task automatic poison_capacity;
+    expected={8{64'hd9c7_a320_b84e_7261}};
+    for (int r=0;r<2;r++) for (int l=0;l<2;l++)
+      transact(1,1,'1,expected,0,0,0,1'(r),1'(l));
+    // Eight distinct poisoned words, even after three failed repairs.
+    repeat(3) fail_pair(0,0,1);
+    transact(0,1,0,0,1);
+    transact(1,1,1,0,1);
+    transact(0,1,0,0,0,0,0,1);
+    // Same word addresses on the other rank consume the remaining eight.
+    fail_pair(1,0,0);
+    fail_pair(0,0,1);
+    transact(0,1,0,0,1,0,0,1);
+    // Repairing rank zero frees just its entries. Reuse those on line one.
+    transact(1,1,'1,expected,0);
+    transact(0,1,0,0,0);
+    transact(0,1,0,0,1,0,0,1);
+    fail_pair(0,1,1);
+    transact(0,1,0,0,1,0,0,0,1);
+    transact(0,1,0,0,0);
+    // A third distinct set of eight really does exceed the 16-entry table.
+    fail_pair(1,1,1,1);
+    repeat(3) begin tick(); assert(fault && !request_ready) else $fatal(1,"overflow fence"); end
+    reset_inline=1; tick(); reset_inline=0; tick();
+    assert(drained && !fault && request_ready) else $fatal(1,"destructive reset");
+    // Reinitialize the backing store before relying on it after recovery.
+    memory_data='0; memory_check='0; expected='0;
+    transact(0,1,0,0,0,0,0,0,1);
+    transact(0,1,0,0,0,0,0,1);
+    $display("INLINE_POISON_CAPACITY_PASS depth=16 ranks=2 repeated_check_failures=3 overflow=1 recovery=1");
+  endtask
+
   initial begin
     request='0; result_value='0; memory_data=0; memory_check=0; expected=0; writes=0; read_count=0; fail_write=-1;
     tick(); rst_n=1;
@@ -118,11 +171,11 @@ module lpddr5_mc_inline_tb;
     expected[7:0]=8'hb7;
     transact(1,1,1,{504'd0,8'hb7},0); transact(0,1,0,0,0);
     // A correctable bit is scrubbed while the granule remains locked.
-    memory_data[23]^=1; transact(0,1,0,0,0,0,1);
-    assert(memory_data==expected) else $fatal(1,"correction scrub missing");
-    memory_data[19]^=1;scrub_with_waiting_rewrite();
+    memory_data[0][0][23]^=1; transact(0,1,0,0,0,0,1);
+    assert(memory_data[0][0]==expected) else $fatal(1,"correction scrub missing");
+    memory_data[0][0][19]^=1;scrub_with_waiting_rewrite();
     // Double error must not be treated as a successful read or partial write.
-    memory_data[30]^=1; memory_data[31]^=1;
+    memory_data[0][0][30]^=1; memory_data[0][0][31]^=1;
     transact(0,1,0,0,1); transact(1,1,1,0,1);
     transact(1,1,'1,expected,0);
     // Check-write failure after data update poisons the locked words.
@@ -130,8 +183,8 @@ module lpddr5_mc_inline_tb;
     transact(0,1,0,0,1); transact(1,1,1,0,1);
     transact(1,1,'1,expected,0); transact(0,1,0,0,0);
     expected={256'd0,expected[255:0]}; transact(0,0,0,0,0);
-    expected={256'd0,memory_data[511:256]}; transact(0,0,0,0,0,1);
-    reset_inline=1; tick(); reset_inline=0; tick(); assert(drained && !fault) else $fatal(1,"destructive reset");
+    expected={256'd0,memory_data[0][0][511:256]}; transact(0,0,0,0,0,1);
+    poison_capacity();
     $display("PASS inline: protected mapping, partial RMW, locked check commits, correction scrub, UE, partial physical failure poison/rewrite, response stalls"); $finish;
   end
 endmodule

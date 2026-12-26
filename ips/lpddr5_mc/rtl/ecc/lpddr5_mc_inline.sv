@@ -43,8 +43,8 @@ module lpddr5_mc_inline #(
   logic [POISON_DEPTH-1:0] poison_valid_q;
   logic [27:0] poison_word_q[POISON_DEPTH];
   logic [POISON_DEPTH-1:0] poison_rank_q;
-  logic poison_hit, poison_any, decode_failed, decode_corrected;
-  int free_poison, affected_words;
+  logic [7:0] poison_hit;
+  logic decode_failed, decode_corrected;
   int poison_index[8];
   logic [POISON_DEPTH-1:0] allocated;
   inline_result_t decoded;
@@ -76,28 +76,26 @@ module lpddr5_mc_inline #(
     completion_o.response=failed_q ? 2'b10 : 2'b00;
     completion_o.data=failed_q ? 512'd0 : (request_q.is_64_bytes ? data_q : request_q.column[0] ? {256'd0,data_q[511:256]} : {256'd0,data_q[255:0]});
     decode_failed=0; decode_corrected=0;decode_syndrome=0; decoded_data=data_q; decoded_checks=0; decoded='0;
-    merged_data=data_q; poison_any=0; free_poison=-1; poison_hit=0; affected_words=0;
+    poison_hit='0;
     allocated=poison_valid_q;
     for (int w=0;w<8;w++) begin
       poison_index[w]=-1;
-      if (request_q.is_64_bytes || w/4==int'(request_q.column[0])) begin
-        for(int p=0;p<POISON_DEPTH;p++)
-          if (!allocated[p] && poison_index[w]<0) begin poison_index[w]=p; allocated[p]=1; end
-      end
-    end
-    for (int w=0;w<8;w++) begin
       // A 32B logical operation selects one half of the reserved 64B line.
-      if (request_q.is_64_bytes || (w/4)==int'(request_q.column[0])) begin
-        affected_words++;
-        poison_hit=0;
+      if (request_q.is_64_bytes || w/4==int'(request_q.column[0])) begin
         for (int p=0;p<POISON_DEPTH;p++)
-          if (poison_valid_q[p] && poison_rank_q[p]==request_q.rank_index && poison_word_q[p]==28'(data_offset_q[30:3])+28'(w)) poison_hit=1;
-        poison_any|=poison_hit;
+          if (poison_valid_q[p] && poison_rank_q[p]==request_q.rank_index
+              && poison_word_q[p]==28'(data_offset_q[30:3])+28'(w)) poison_hit[w]=1;
+        // A failed repair leaves existing entries intact, even at capacity.
+        // Reserve a different free entry for each newly affected word.
+        if (!poison_hit[w]) begin
+          for (int p=0;p<POISON_DEPTH;p++)
+            if (!allocated[p] && poison_index[w]<0) begin poison_index[w]=p; allocated[p]=1; end
+        end
         if (!request_q.is_write || request_q.byte_enable[(request_q.is_64_bytes ? w : w%4)*8+:8]!=8'hff) begin
           decoded=inline_decode(data_q[w*64+:64],check_q[(int'(check_index_q)+w)*8+:8]);
-          if((decoded.uncorrectable || poison_hit) && !decode_failed) decode_syndrome=9'(decoded.syndrome);
+          if((decoded.uncorrectable || poison_hit[w]) && !decode_failed) decode_syndrome=9'(decoded.syndrome);
           else if(decoded.corrected && !decode_corrected && !decode_failed) decode_syndrome=9'(decoded.syndrome);
-          decode_failed|=decoded.uncorrectable || poison_hit;
+          decode_failed|=decoded.uncorrectable || poison_hit[w];
           decode_corrected|=decoded.corrected;
           decoded_data[w*64+:64]=decoded.data;
         end
@@ -156,7 +154,8 @@ module lpddr5_mc_inline #(
             // After a physical update may have begun, poison all words in the
             // locked logical granule. Exhausted detail capacity faults closed.
             if (state_q inside {DATA_WRITE_WAIT,CHECK_WRITE_WAIT}) begin
-              for (int w=0;w<8;w++) if (request_q.is_64_bytes || w/4==int'(request_q.column[0])) begin
+              for (int w=0;w<8;w++) if (!poison_hit[w] &&
+                  (request_q.is_64_bytes || w/4==int'(request_q.column[0]))) begin
                 if (poison_index[w]>=0) begin
                   poison_valid_q[poison_index[w]]<=1; poison_rank_q[poison_index[w]]<=request_q.rank_index;
                   poison_word_q[poison_index[w]]<=28'(data_offset_q[30:3])+28'(w);
@@ -200,5 +199,5 @@ module lpddr5_mc_inline #(
     end
   end
   logic unused_internal;
-  assign unused_internal=^{poison_any,affected_words,corrected_q,data_committed_q,free_poison,allocated,offset_value[30],offset_value[4:0]};
+  assign unused_internal=^{corrected_q,data_committed_q,allocated,offset_value[30],offset_value[4:0]};
 endmodule

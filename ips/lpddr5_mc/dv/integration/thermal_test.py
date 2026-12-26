@@ -57,13 +57,15 @@ class ThermalReturnTests(unittest.TestCase):
         self.complete()
         p = self.model.p["dram_ck"]
         self.model.command(100, 1, activate(0, 0)[0])
-        self.model.command(101, 1, activate(0, 0)[1])
+        act2 = 101
+        self.model.command(act2, 1, activate(0, 0)[1])
+        # MR4 code 13 extends both limits by two cycles after ACT-2.
         with self.assertRaisesRegex(Violation, "access without ready open row"):
-            self.model.command(100 + p["trcd"], 1, access(False, 32, 0, 0))
-        self.model.command(102 + p["trcd"], 1, access(False, 32, 0, 0))
+            self.model.command(act2 + p["trcd"] + 1, 1, access(False, 32, 0, 0))
+        self.model.command(act2 + p["trcd"] + 2, 1, access(False, 32, 0, 0))
         with self.assertRaisesRegex(Violation, "PRE/REF recovery"):
-            self.model.command(100 + p["tras_min"], 1, maintenance("PRE", 0, False))
-        self.model.command(102 + p["tras_min"], 1, maintenance("PRE", 0, False))
+            self.model.command(act2 + p["tras_min"] + 1, 1, maintenance("PRE", 0, False))
+        self.model.command(act2 + p["tras_min"] + 2, 1, maintenance("PRE", 0, False))
         with self.assertRaisesRegex(ValueError, "missed periodic refresh"):
             self.model.command(782, 0, 0)
 

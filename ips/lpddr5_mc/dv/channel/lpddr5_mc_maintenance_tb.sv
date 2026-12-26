@@ -1,13 +1,13 @@
 module lpddr5_mc_maintenance_tb;
   import lpddr5_mc_contract_pkg::*;
   import lpddr5_mc_channel_pkg::*;
-  logic clk=0,rst_n=0,reset_maintenance=0,start=0,per_bank=0,temperature_valid=0,sr_request=0;
+  logic clk=0,rst_n=0,cold_rst_n=0,reset_maintenance=0,start=0,per_bank=0,temperature_valid=0,sr_request=0;
   logic [4:0] temperature=9,thermal;
   logic [1:0] sr_enter=0,sr_exit=0,external_refresh=0;
   logic request_valid,request_ready=0,request_rank,request_rfm,request_all;
   logic [2:0] request_pair;
   logic [1:0][7:0] allowed;
-  logic urgent,fault,extra,effective_per_bank,mr4_request,zq_request,mr4_done=0,zq_done=0;
+  logic urgent,fault,recovery_required,extra,effective_per_bank,mr4_request,zq_request,mr4_done=0,zq_done=0;
   logic [31:0] budget,diagnostic;
   lpddr5_mc_profile_t profile,effective;
   lpddr5_mc_event_t event_value;
@@ -15,16 +15,16 @@ module lpddr5_mc_maintenance_tb;
   logic [1:0] recovered;
   logic unused_debug;
   assign unused_debug=^{rank_budget,recovered,diagnostic,zq_request,effective};
-  lpddr5_mc_maintenance dut(.clk_ck_i(clk),.rst_ni(rst_n),.destructive_reset_i(reset_maintenance),.start_i(start),.profile_i(profile),.per_bank_i(per_bank),
+  lpddr5_mc_maintenance dut(.clk_ck_i(clk),.rst_ni(rst_n),.cold_rst_ni(cold_rst_n),.destructive_reset_i(reset_maintenance),.start_i(start),.profile_i(profile),.per_bank_i(per_bank),
     .pins_idle_i(1'b0),
     .event_i(event_value),.temperature_valid_i(temperature_valid),.temperature_i(temperature),.self_refresh_enter_i(sr_enter),.self_refresh_exit_i(sr_exit),
     .self_refresh_request_i(sr_request),.request_valid_o(request_valid),.request_ready_i(request_ready),.request_rank_o(request_rank),.request_rfm_o(request_rfm),
-    .request_all_o(request_all),.request_pair_o(request_pair),.activate_allowed_o(allowed),.urgent_o(urgent),.fault_o(fault),.extra_pending_o(extra),
+    .request_all_o(request_all),.request_pair_o(request_pair),.activate_allowed_o(allowed),.urgent_o(urgent),.fault_o(fault),.recovery_required_o(recovery_required),.extra_pending_o(extra),
     .refresh_budget_o(budget),.effective_per_bank_o(effective_per_bank),.effective_profile_o(effective),.mr4_request_o(mr4_request),.zq_request_o(zq_request),.mr4_done_i(mr4_done),.zq_done_i(zq_done),
     .thermal_o(thermal),.diagnostic_o(diagnostic),.external_refresh_i(external_refresh),.external_refresh_age_i({32'd1,32'd1}),.rank_refresh_budget_o(rank_budget),.external_refresh_recovered_o(recovered));
   task automatic tick; #1; clk=1; #1; clk=0; #1; endtask
   task automatic reset;
-    rst_n=0; tick(); rst_n=1; event_value='0; sr_enter=0; sr_exit=0; external_refresh=0;sr_request=0; temperature_valid=0;
+    cold_rst_n=0; rst_n=0; tick(); cold_rst_n=1; rst_n=1; event_value='0; sr_enter=0; sr_exit=0; external_refresh=0;sr_request=0; temperature_valid=0;
     per_bank=0; request_ready=0; start=1; mr4_done=0; zq_done=0; tick(); start=0;
   endtask
   task automatic wait_request;
@@ -34,6 +34,60 @@ module lpddr5_mc_maintenance_tb;
       tick(); assert(!fault) else $fatal(1,"maintenance before request");
     end
     $fatal(1,"missing maintenance request");
+  endtask
+  task automatic operational_reset_history;
+    logic [63:0] exit_ck,pair_ck;
+    logic [31:0] first_fault;
+    profile=fixture_profile(0,0,0,0,0,0);profile.ranks=2;reset();
+    event_value.row_opened=1;event_value.bank=3;tick();event_value='0;
+    sr_enter=3;tick();sr_enter=0;
+    exit_ck=dut.ck_q;sr_exit=1;tick();sr_exit=0;
+    assert(dut.raa_q[0][3]==1 && dut.self_refresh_q==2 && extra && !fault)
+      else $fatal(1,"ordinary self-refresh lost activation or exit obligation");
+    // Rank 1 stays asleep. A hotter code creates debt on the active rank.
+    repeat(850) tick();
+    temperature_valid=1;temperature=13;tick();temperature=0;tick();temperature_valid=0;
+    first_fault=diagnostic;
+    assert(fault && first_fault[31:28]==4 && thermal==13 && dut.thermal_debt_q==1
+      && dut.last_refresh_q[0]==exit_ck && dut.pending_q)
+      else $fatal(1,"maintenance history not established");
+    rst_n=0;tick();rst_n=1;
+    repeat(5) begin
+      tick();
+      assert(cold_rst_n && recovery_required && fault && diagnostic==first_fault && thermal==13
+        && effective.dram_ck_trcd==profile.dram_ck_trcd+2 && dut.thermal_debt_q==1
+        && dut.raa_q[0][3]==1 && dut.self_refresh_q==2 && extra && dut.pending_q
+        && dut.last_refresh_q[0]==exit_ck && !request_valid && allowed==0)
+        else $fatal(1,"operational reset erased maintenance history before confirmation");
+    end
+    reset_maintenance=1;tick();reset_maintenance=0;
+    assert(!recovery_required && !fault && diagnostic==first_fault && thermal==9 && dut.thermal_debt_q==0
+      && dut.raa_q[0][3]==0 && dut.self_refresh_q==0 && !extra && !dut.pending_q
+      && dut.last_refresh_q[0]==dut.ck_q && !request_valid)
+      else $fatal(1,"confirmed recovery did not clear volatile history and retain diagnostic");
+
+    // A healthy, stalled REFpb round must also stop on reset. A spurious
+    // start or READY while waiting for confirmation cannot drain the pair.
+    profile.ranks=1;reset();per_bank=1;wait_request();
+    assert(!fault && !request_all && request_pair==0 && diagnostic==0)
+      else $fatal(1,"cold startup or initial REFpb");
+    pair_ck=dut.ck_q;request_ready=1;tick();request_ready=0;wait_request();
+    assert(request_pair==1 && dut.last_pair_q[0]==pair_ck && pair_ck!=0)
+      else $fatal(1,"REFpb progress not established");
+    rst_n=0;tick();rst_n=1;start=1;request_ready=1;
+    repeat(5) begin
+      tick();
+      assert(recovery_required && !request_valid && !mr4_request && !zq_request && allowed==0 && !fault
+        && dut.pending_q && dut.next_pair_q[0]==1 && dut.last_pair_q[0]==pair_ck)
+        else $fatal(1,"unconfirmed REFpb obligation lost or reissued");
+    end
+    start=0;request_ready=0;reset_maintenance=1;tick();reset_maintenance=0;
+    assert(!recovery_required && !dut.pending_q && dut.next_pair_q[0]==0 && dut.last_pair_q[0]==dut.ck_q)
+      else $fatal(1,"confirmed recovery kept prior REFpb state");
+    start=1;tick();start=0;
+    assert(allowed[0]=='1 && !fault && !request_valid && budget>3000)
+      else $fatal(1,"fresh service after confirmed recovery");
+    $display("MAINTENANCE_RESET_PASS warm_fault=1 warm_pending=1 confirmed=2 cold=1");
   endtask
   task automatic normal_poll_cadence;
     // The benchmark's complete REF/MR4 admission fits within 300 CK,
@@ -132,6 +186,7 @@ module lpddr5_mc_maintenance_tb;
     logic held_rank,held_rfm,held_all;
     logic [2:0] held_pair;
     profile=fixture_profile(0,0,0,0,0,0); profile.ranks=1; event_value='0;
+    operational_reset_history();
     normal_poll_cadence();
     normal_refresh_command_deadline();
     rfm_poll_preemption();

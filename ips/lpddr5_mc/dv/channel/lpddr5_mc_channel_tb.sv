@@ -1,7 +1,7 @@
 module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
   import lpddr5_mc_contract_pkg::*;
   import lpddr5_mc_channel_pkg::*;
-  logic clk=0,rst_n=1,request_valid=0,request_ready,completion_valid,completion_ready=1;
+  logic clk=0,rst_n=1,warm_rst_n=1,request_valid=0,request_ready,completion_valid,completion_ready=1;
   logic host_settled=1,reset_confirmed=0,command_valid=0,command_ready,command_rejected,train_ack=0;
   logic prepared,prepare_error,fsp_ready,fsp_declined;
   logic [31:0] prepared_epoch,committed_epoch,request_boot=0,request_epoch=1,train_token=0;
@@ -42,7 +42,7 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
   logic unused_debug;
   assign unused_debug=^{fsp_snapshot,notification_valid,notification_error_valid,notification_events,notification_boot,notification_epoch,notification_error,first_error_valid,first_error_version,first_error_boot,first_error_epoch,status_value,command_rejected,fsp_ready,fsp_declined,wck,prepared_epoch,committed_epoch,management_out};
   lpddr5_mc_channel #(.DEPTH(16),.PER_BANK_REFRESH(PER_BANK_REFRESH)) dut (
-    .clk_ck_i(clk),.rst_ni(rst_n),.cold_rst_ni(rst_n),.force_fault_i(1'b0),.request_valid_i(request_valid),.request_ready_o(request_ready),.request_i(request),.request_boot_epoch_i(request_boot),.request_config_epoch_i(request_epoch),
+    .clk_ck_i(clk),.rst_ni(rst_n && warm_rst_n),.cold_rst_ni(rst_n),.force_fault_i(1'b0),.request_valid_i(request_valid),.request_ready_o(request_ready),.request_i(request),.request_boot_epoch_i(request_boot),.request_config_epoch_i(request_epoch),
     .completion_valid_o(completion_valid),.completion_ready_i(completion_ready),.completion_o(completion),
     .feedback_valid_i(1'b0),.feedback_i(lpddr5_mc_channel_response_feedback_t'('0)),.host_settled_i(host_settled),.reset_confirmed_i(reset_confirmed),
     .command_valid_i(command_valid),.command_i(command),.command_ready_o(command_ready),.command_rejected_o(command_rejected),.train_ack_i(train_ack),.train_token_i(train_token),
@@ -174,27 +174,53 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
   task automatic send_command(input lpddr5_mc_channel_command_t value);
     assert(command_ready) else $fatal(1,"command not ready");command=value;command_valid=1;tick();command_valid=0;
   endtask
-  // QUIET continues maintenance. ENABLE can be declined on an urgent CK;
-  // observe that disposition before issuing any traffic and retry boundedly.
+  // The pending request can retire on the very edge that samples ENABLE.
+  // Check the registered disposition against urgency on that edge.
+  logic enable_handshake_q,enable_urgent_q;
+  always_ff @(posedge clk) begin
+    enable_handshake_q<=command_valid && command_ready && command==CH_CMD_ENABLE;
+    enable_urgent_q<=dut.maintenance_urgent;
+  end
+  task automatic try_quiet_enable(input bit pending_probe);
+    assert(status_value.state==1 && status_value.owner==LPDDR5_MC_OWN_CONTROLLER &&
+           status_value.config_valid && status_value.train_done && status_value.memory_trusted &&
+           !status_value.fault && !request_ready)
+      else $fatal(1,"ENABLE requires trained, trusted, configured QUIET with admission closed");
+    command=CH_CMD_ENABLE;command_valid=1;step();command_valid=0;
+    assert(enable_handshake_q) else $fatal(1,"ENABLE did not handshake CK%0d",cycles);
+    if(pending_probe) begin
+      assert(enable_urgent_q) else $fatal(1,"pending maintenance missed ENABLE overlap CK%0d",cycles);
+    end
+    if(enable_urgent_q) begin
+      assert(command_rejected && status_value.state==1 && !request_ready)
+        else $fatal(1,"urgent ENABLE must be rejected in QUIET with admission closed CK%0d",cycles);
+    end else begin
+      assert(!enable_urgent_q && !command_rejected && status_value.state==2)
+        else $fatal(1,"eligible ENABLE failed to enter RUN CK%0d",cycles);
+    end
+  endtask
   task automatic enable_after_maintenance;
     int declined;
-    logic urgent_before;
     declined=0;
+    // Use a real pending refresh within the existing thermal dwell. Leave
+    // the restart at its original CK even if that edge has no urgent work.
+    repeat(5000) begin
+      if(declined==0 && dut.maintenance_valid && command_ready) begin
+        try_quiet_enable(1);declined++;
+      end else step();
+    end
+    assert(declined!=0) else $fatal(1,"no pending maintenance overlapped ENABLE during thermal dwell");
+    $display("stress hot13 finished CK%0d REF=%0d MR4=%0d",cycles,refresh_count,mr4_count);
+    assert(dut.thermal==13) else $fatal(1,"hot MR4 not observed");
     for(int c=0;c<2000;c++) begin
-      assert(status_value.state==1 && status_value.config_valid && status_value.memory_trusted && !status_value.fault)
-        else $fatal(1,"enable retry requires trusted configured QUIET");
-      #1;urgent_before=dut.maintenance_urgent;
-      send_command(CH_CMD_ENABLE);
-      if(status_value.state==2) begin
-        assert(!command_rejected) else $fatal(1,"RUN with rejected ENABLE");
+      try_quiet_enable(0);
+      if(!enable_urgent_q) begin
         $display("PASS enable after maintenance CK=%0d declines=%0d",cycles,declined);
         step();return;
       end
-      assert(command_rejected && urgent_before && status_value.state==1 && !request_ready)
-        else $fatal(1,"ENABLE decline without urgent maintenance or quiet admission fence");
       declined++;step();
     end
-    $fatal(1,"ENABLE remained declined for 2000 CK");
+    $fatal(1,"ENABLE remained declined for 2000 attempts");
   endtask
   task automatic wait_quiet;
     for(int c=0;c<2000;c++) begin step();if(status_value.state==1 && status_value.drained) return;end
@@ -220,16 +246,24 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
     g.bank_group=2'(n/2);g.bank=2'(n/8);g.row=18'(n/32);g.column=12'((n%16)*2);g.qos_class=2'(n);
     g.address=(40'(g.rank_index)<<30)|(40'(g.row)<<15)|(40'({g.bank_group,g.bank})<<11)|(40'(g.column)<<5);
     g.is_write=write_access;g.is_64_bytes=1;g.byte_enable=n%3==0 ? 64'hffffffffffffffff : 64'hff00ff00ffff00ff;
+    if(n%6==1) g.byte_enable[31:0]='1;
+    if(n%6==2) g.byte_enable[63:32]='1;
+    if(n==7) g.byte_enable[63:32]='0;
+    if(n==8) g.byte_enable[31:0]='0;
     for(int b=0;b<64;b++) g.data[b*8+:8]=8'(n*17+b);
     return g;
   endfunction
   task automatic stream(input logic writes,input int count);
     int sent,received,n,deadline,idle_ck,start_ck;
     logic [95:0] seen;
+    logic [95:0][1:0] write_halves;
+    int first_half_ck[96];
+    int full_low,full_high,masked_low,masked_high;
     logic holding,progress;
     lpddr5_mc_granule_t expected;
     logic unused_expected;
-    sent=0;received=0;seen=0;holding=0;idle_ck=0;start_ck=cycles;
+    sent=0;received=0;seen=0;holding=0;idle_ck=0;start_ck=cycles;write_halves='0;
+    full_low=0;full_high=0;masked_low=0;masked_high=0;
     // Strict link epochs serialize MR43 and read-clear/WCK recovery for every
     // physical half when the admitted drain reserve nearly fills the poll
     // bound. REFpb adds complete rank/pair rounds. Scale the total deadline
@@ -239,6 +273,33 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
       progress=0;
       request=granule(sent,writes);request_valid=sent<count;completion_ready=c%11<7;
       #1;
+      // Decode pins independently of the backend. CAS shares WR32's low
+      // three bits. Only aligned WR32 has bit three clear. Inline RMW
+      // produces its own full-line data/check traffic outside this model.
+      if(writes && !cfg.inline_ecc && ca.cs!=0 && ca.address[3:0]!=4'd12
+          && ca.address[2:0] inside {3'd2,3'd4,3'd6}) begin
+        n=int'(memory_model.rows[ca.cs==2][ca.address[10:7]])*32
+          +int'({ca.address[8:7],ca.address[10:9],ca.cs==2});
+        assert(n<sent && ca.cs inside {1,2} && {ca.address[6:4],ca.address[12:11]}==5'(n%16))
+          else $fatal(1,"unexpected stream write n=%0d CA=%h",n,ca.address);
+        expected=granule(n,1);
+        if(expected.byte_enable=='1) begin
+          assert(ca.address[2:0]==4 && write_halves[n]==0) else $fatal(1,"expected one WR32 n=%0d",n);
+          write_halves[n]=3;
+        end else begin
+          assert(ca.address[2:0]==2 && !write_halves[n][ca.address[3]])
+            else $fatal(1,"expected two distinct MWR16 halves n=%0d CA=%h CK=%0d",n,ca.address,cycles);
+          if(write_halves[n]==0) first_half_ck[n]=cycles;
+          else assert(cycles-first_half_ck[n]>=16) else $fatal(1,"split MWR16 spacing n=%0d",n);
+          write_halves[n][ca.address[3]]=1;
+          if(write_halves[n]==3) begin
+            if(expected.byte_enable[31:0]=='1) full_low++;
+            if(expected.byte_enable[63:32]=='1) full_high++;
+            if(expected.byte_enable[31:0]=='0) masked_low++;
+            if(expected.byte_enable[63:32]=='0) masked_high++;
+          end
+        end
+      end
       if(holding) assert(completion_valid && completion==held_completion) else $fatal(1,"stalled connected completion");
       holding=completion_valid && !completion_ready;held_completion=completion;
       if(request_valid && request_ready) begin sent++;progress=1;end
@@ -247,6 +308,8 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
         assert(n>=0 && n<count && !seen[n] && completion.identity.boot_epoch==request_boot && completion.identity.config_epoch==request_epoch
           && completion.identity.generation==1 && completion.physical_done && completion.integrity_done && !completion.failed && completion.is_write==writes)
           else $fatal(1,"connected completion identity/stage n=%0d",n);
+        if(writes && !cfg.inline_ecc)
+          assert(write_halves[n]==3) else $fatal(1,"incomplete physical write n=%0d",n);
         if(!writes) for(int b=0;b<64;b++)
           assert(completion.data[b*8+:8]==(expected.byte_enable[b] ? expected.data[b*8+:8] : 8'd0)) else $fatal(1,"memory byte n=%0d b=%0d got=%h",n,b,completion.data[b*8+:8]);
         seen[n]=1;received++;progress=1;
@@ -266,6 +329,12 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
         dut.maintenance.next_pair_q[0],dut.maintenance.next_pair_q[1],dut.maintenance.pending_q,dut.issued,dut.accepted_q,mr43_count,refresh_count);
     end
     assert(sent==count && received==count) else $fatal(1,"connected stream progress sent=%0d done=%0d",sent,received);
+    if(writes && !cfg.inline_ecc && count>=9) begin
+      assert(full_low>0 && full_high>0 && masked_low>0 && masked_high>0)
+        else $fatal(1,"missing asymmetric mask case");
+      $display("SPLIT_MWR16_PASS ratio=%0d requests=%0d full_low=%0d full_high=%0d masked_low=%0d masked_high=%0d",
+        cfg.profile.ratio,count,full_low,full_high,masked_low,masked_high);
+    end
     $display("PASS stream progress writes=%0d count=%0d elapsedCK=%0d deadline=%0d",writes,count,cycles-start_ck,deadline);
   endtask
   task automatic run_case(input logic ratio_two,link_writes,inline_mode,input int divisor,input logic always_on=1);
@@ -536,12 +605,58 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
     end else begin
       row_churn();$display("stress row churn finished CK%0d REF=%0d RFM=%0d",cycles,refresh_count,rfm_count);assert(rfm_count>0) else $fatal(1,"mandatory RFM not exercised");
       send_command(CH_CMD_QUIESCE);wait_quiet();mr4=13;
-      repeat(5000) step();$display("stress hot13 finished CK%0d REF=%0d MR4=%0d",cycles,refresh_count,mr4_count);assert(dut.thermal==13) else $fatal(1,"hot MR4 not observed");
       enable_after_maintenance();stream(1,8);stream(0,8);
       send_command(CH_CMD_QUIESCE);wait_quiet();mr4=15;
       repeat(5000) step();assert(dut.thermal==15) else $fatal(1,"hottest MR4 not observed");
       $display("PASS connected stress REFpb=%0d: paired RAA/RFM bound, hot thermal refresh/derating and MR4 service",PER_BANK_REFRESH);
     end
+  endtask
+  // Hold the memory and cold domain live. A new image and a matching
+  // training token cannot retire the previous boot's maintenance state.
+  task automatic warm_reset_case;
+    logic [63:0] saved_refresh[2];
+    logic escaped;
+    setup_control();
+    repeat(8) step();
+    for(int r=0;r<2;r++) begin
+      saved_refresh[r]=dut.maintenance.last_refresh_q[r];
+      assert(saved_refresh[r]!=0) else $fatal(1,"missing pre-reset timestamp rank=%0d",r);
+    end
+    warm_rst_n=0;management_in='0;repeat(2) tick();warm_rst_n=1;
+    cfg.config_epoch=2;request_epoch=2;
+    config_mailbox='0;config_mailbox.destinations=1;config_mailbox.epoch=cfg.config_epoch;
+    config_mailbox.payload_crc=config_crc(cfg);config_mailbox.prepare=1;tick();
+    assert(prepared && !prepare_error) else $fatal(1,"warm reset PREPARE stimulus");
+    config_mailbox.prepare=0;config_mailbox.commit=1;tick();config_mailbox='0;
+    assert(status_value.config_valid && committed_epoch==2 && status_value.boot_epoch==0)
+      else $fatal(1,"warm reset did not present a newer profile on the current boot");
+    management_in.init_complete=1;management_in.training_epoch=0;train_token=0;
+    escaped=0;
+    for(int c=0;c<10;c++) begin
+      train_ack=c==3;
+      command_valid=c==7;command=CH_CMD_ENABLE;
+      tick();
+      escaped |= status_value.train_request || status_value.train_done || status_value.memory_trusted
+        || status_value.state==2 || request_ready || ca.cs!=0 || dut.maintenance.running_q;
+      for(int r=0;r<2;r++) assert(dut.maintenance.last_refresh_q[r]==saved_refresh[r])
+        else $fatal(1,"warm reset replaced history rank=%0d",r);
+    end
+    command_valid=0;train_ack=0;
+    assert(!escaped && status_value.fault && status_value.state==5)
+      else $fatal(1,"warm reset bypassed recovery trusted=%b enabled=%b ready=%b maintenance=%b",
+        status_value.memory_trusted,status_value.state==2,request_ready,dut.maintenance.running_q);
+    send_command(CH_CMD_RECOVER);
+    assert(command_rejected && status_value.fault && status_value.boot_epoch==0)
+      else $fatal(1,"warm reset accepted unconfirmed recovery");
+    reset_confirmed=1;send_command(CH_CMD_RECOVER);memory_reset=1;tick();memory_reset=0;reset_confirmed=0;
+    assert(!status_value.fault && !status_value.config_valid && !status_value.memory_trusted && status_value.boot_epoch==1)
+      else $fatal(1,"confirmed recovery did not restart boot");
+    cfg.boot_epoch=1;request_boot=1;cfg.config_epoch=3;request_epoch=3;
+    publish(1);boot();
+    assert(dut.maintenance.running_q && request_ready) else $fatal(1,"maintenance did not restart with admission");
+    for(int c=0;c<3200;c++) begin step();if(refresh_count>0) break;end
+    assert(refresh_count>0) else $fatal(1,"no refresh issued on recovered boot");
+    $display("CHANNEL_WARM_RESET_PASS perbank=%0d ranks=2 blocked_epoch=2 fresh_epoch=3 refresh=%0d",PER_BANK_REFRESH,refresh_count);
   endtask
   `include "channel_observer.svh"
   `include "dirty_management.svh"
@@ -562,6 +677,7 @@ module lpddr5_mc_channel_tb #(parameter bit PER_BANK_REFRESH=0);
     if(selected_case inside {0,7}) poll_once_case();
     if(selected_case inside {0,8}) poll_handoff_case();
     if(selected_case==9) for(int kind=0;kind<4;kind++) for(int failed=0;failed<2;failed++) dirty_management_case(kind,1'(failed));
+    if(selected_case inside {0,10}) warm_reset_case();
     c2_complete=1;
     $display("PASS selected channel cases selection=%0d",selected_case);$finish;
   end

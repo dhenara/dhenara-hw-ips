@@ -95,6 +95,25 @@ class WriteCompletionTests(unittest.TestCase):
                     self.assertEqual(epoch.acknowledge(3, 50), "SLVERR")
                 epoch.add(4, 50, 60)
 
+    def test_mr43_nonzero_status_fails_only_the_reporting_rank_epoch(self):
+        for status in (0x01, 0x40, 0x80, 0xFF):
+            for posted in (False, True):
+                with self.subTest(status=status, posted=posted):
+                    failing = WriteEpoch(posted=posted)
+                    other = WriteEpoch(posted=posted)
+                    for epoch in (failing, other):
+                        epoch.add(1, 10, 30)
+                        epoch.add(2, 20, 40)
+                        if posted:
+                            epoch.offer(2, 40)
+                        epoch.poll(266)
+                    self.assertEqual(
+                        failing.settle(286, status, 8, 12), {1: "SLVERR", 2: "OKAY" if posted else "SLVERR"}
+                    )
+                    self.assertEqual(failing.late_error, posted)
+                    self.assertEqual(other.settle(286, 0, 8, 12), {1: "OKAY", 2: "OKAY"})
+                    self.assertFalse(other.late_error)
+
     def test_strict_success_waits_for_clean_mr43_and_actual_handshake(self):
         epoch = WriteEpoch()
         epoch.add(1, 0, 30)

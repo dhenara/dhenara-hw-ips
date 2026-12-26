@@ -15,6 +15,9 @@ def main() -> None:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--build-subdir", default="host-axi")
     parser.add_argument("--default-only", action="store_true")
+    parser.add_argument(
+        "--epoch-stress", action="store_true", help="Exercise two full generation rollovers on the default variant"
+    )
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.build_subdir):
         parser.error("build subdirectory must be a simple name")
@@ -79,16 +82,10 @@ def main() -> None:
         "-f",
         "ips/lpddr5_mc/rtl/host/axi-files.f",
     ]
-    variants = (
-        [(128, 16, 8, 40)]
-        if args.default_only
-        else [
-            (128, 16, 8, 40),
-            (64, 16, 4, 32),
-            (128, 32, 8, 36),
-            (256, 64, 16, 40),
-        ]
-    )
+    default_variant = (128, 16, 8, 40)
+    variants = [default_variant]
+    if not args.default_only:
+        variants.extend([(64, 16, 4, 32), (128, 32, 8, 36), (256, 64, 16, 40)])
     observed = []
     for bits, depth, ids, addresses in variants:
         name = f"b{bits}-d{depth}-i{ids}-a{addresses}"
@@ -112,9 +109,27 @@ def main() -> None:
             ],
             "compile-" + name,
         )
-        output = run([str(build / "Vlpddr5_mc_axi_bridge_tb")], "run-" + name)
-        if "AXI_BRIDGE_PASS" not in output:
-            raise SystemExit("Missing actual RTL completion witness")
+        stress = args.epoch_stress and (bits, depth, ids, addresses) == default_variant
+        simulation = [str(build / "Vlpddr5_mc_axi_bridge_tb")]
+        if stress:
+            simulation.append("+epoch_stress")
+        output = run(simulation, "run-" + name)
+        lines = output.splitlines()
+        if not any(line.startswith("AXI_BRIDGE_PASS ") for line in lines):
+            raise SystemExit(f"{name}: missing actual RTL completion witness")
+        if lines.count("AXI_POSTED_RETIREMENT_ABORT_PASS") != 1:
+            raise SystemExit(f"{name}: expected exactly one posted retirement abort witness")
+        epochs = [line for line in lines if "AXI_GENERATION_EPOCH_PASS" in line or "AXI_EPOCH_MULTISLOT_PASS" in line]
+        expected = (
+            [
+                "AXI_EPOCH_MULTISLOT_PASS outstanding=2 remaining_slot=1 generation=ffff",
+                "AXI_GENERATION_EPOCH_PASS slots=2 read=65537 write=65536 imports=131073",
+            ]
+            if stress
+            else []
+        )
+        if epochs != expected:
+            raise SystemExit(f"{name}: expected rollover witnesses {expected!r}, got {epochs!r}")
         observed.append(output)
     source_changed = any(
         hashlib.sha256((repo / path).read_bytes()).hexdigest() != digest for path, digest in manifest.items()
@@ -126,6 +141,7 @@ def main() -> None:
         "source_changed_during_run": source_changed,
         "result": "failed" if source_changed else "passed",
         "simulator": version,
+        "epoch_stress": args.epoch_stress,
         "commands": records,
         "observed": observed,
         "limitations": [

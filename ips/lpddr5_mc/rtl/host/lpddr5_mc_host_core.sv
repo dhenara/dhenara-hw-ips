@@ -99,7 +99,7 @@ module lpddr5_mc_host_core #(
   int compose_next;
   lpddr5_mc_host_config_t config_q;
   logic [63:0] next_order_q, next_tag_q;
-  logic [PORTS-1:0][31:0] expected_sequence_q;
+  logic [PORTS-1:0][63:0] expected_sequence_q;
   logic [PORTS-1:0][$clog2(SLOTS)-1:0] aw_slot, ar_slot, w_slot;
   logic [PORTS-1:0][31:0] b_select, r_select, validation_select;
   logic [PORTS-1:0][31:0] retire_select;
@@ -208,9 +208,12 @@ module lpddr5_mc_host_core #(
       if (transactions[j].order_number>transactions[leader].order_number
           && 41'(transactions[j].hazard_low)<high_address && low_address<transactions[j].hazard_high
           && (!transactions[j].write_access || !merge_context(leader,j))) okay=0;
+      // An older access can block an intervening compatible writer on a
+      // different byte from the candidate. In that case issue the leader
+      // alone. Checking only the candidate's bytes could skip the blocked
+      // writer and let it overwrite younger data after this merge.
       if (transactions[j].order_number<transactions[leader].order_number && !transactions[j].integrity_done
-          && 41'(transactions[j].hazard_low)<transactions[candidate].hazard_high
-          && 41'(transactions[candidate].hazard_low)<transactions[j].hazard_high) okay=0;
+          && 41'(transactions[j].hazard_low)<high_address && low_address<transactions[j].hazard_high) okay=0;
     end
     return okay;
   endfunction
@@ -241,10 +244,10 @@ module lpddr5_mc_host_core #(
       retire_select[p] = -1; retire_o[p] = '0;
       for (int d=0; d<DEPTH; d++) begin
         core_slot_available_o[p][0][d] = !transactions[slot_index(p,1,6'(d))].valid
-          && expected_sequence_q[p] != 32'hffffffff
+          && expected_sequence_q[p] != '1
           && writes_live < int'(config_q.write_limit[p]) && enable_i && config_valid_o && !fault_o && !fatal_i;
         core_slot_available_o[p][1][d] = !transactions[slot_index(p,0,6'(d))].valid
-          && expected_sequence_q[p] != 32'hffffffff
+          && expected_sequence_q[p] != '1
           && reads_live < int'(config_q.read_limit[p]) && enable_i && config_valid_o && !fault_o && !fatal_i;
       end
       b_o[p] = b_payload_q[p]; r_o[p] = r_payload_q[p];

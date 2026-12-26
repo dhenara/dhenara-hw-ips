@@ -348,7 +348,8 @@ class WriteEpoch:
         if type(mr43) is not int or not 0 <= mr43 < 256:
             raise ValueError("MR43 value")
         self.advance(at)
-        error = bool(mr43 & 128)
+        # The controller treats any nonzero MR43 return as a failed rank epoch.
+        error = mr43 != 0
         result = {tag: self._outcome(tag, error) for tag in self.tags}
         self._close()
         return result

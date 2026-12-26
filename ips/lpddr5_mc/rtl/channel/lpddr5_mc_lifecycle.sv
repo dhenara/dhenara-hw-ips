@@ -57,7 +57,8 @@ module lpddr5_mc_lifecycle (
   logic master_sel_q;
   logic [1:0][31:0] refresh_age_q;
   logic [1:0] active_ranks, boot_sr_q;
-  logic drained, known_ranks;
+  logic drained, known_ranks, phy_priority;
+  state_t after_phy;
   logic [31:0] master_limit, wake_limit, residency_limit;
   logic [31:0] master_remaining, refresh_recovery_window;
   // All admitted profiles keep CK at 800 MHz. JESD209-5C Figure 150 /
@@ -70,9 +71,14 @@ module lpddr5_mc_lifecycle (
   assign active_ranks=2'b11>>(2-int'(profile_i.ranks));
   assign drained=host_settled_i && backend_drained_i && integrity_drained_i;
   assign known_ranks=(rank_report_valid_i & active_ranks)==active_ranks;
+  // An unaccepted command stays with its source throughout PHY service.
+  // After acceptance, the frozen FSP command remains ours until it runs.
+  // Recheck drain and retention after every intervening PHY transaction.
+  assign phy_priority=master_pending_q || management_i.phymstr_req || management_i.phyupd_req;
+  assign after_phy=operation_q==CH_CMD_FSP ? DRAIN : QUIET;
   // An accepted WAKE must survive the minimum residency bound. Do not
   // acknowledge the command in LP_HOLD until it can actually take effect.
-  assign command_ready_o=state_q inside {QUIET,RUN,FAILED}
+  assign command_ready_o=(state_q inside {QUIET,RUN} && !phy_priority) || state_q==FAILED
     || (state_q==LP_HOLD && elapsed_q+1>=residency_limit);
   // The upstream host closes new source admission before requesting drain.
   // Already accepted AXI work may still be in its CDC queues, so channel
@@ -135,7 +141,7 @@ module lpddr5_mc_lifecycle (
     case(state_q)
       BOOT: if(profile_valid_i && elapsed_q>32'(profile_i.management_ck_boot_timeout)) failure_code=1;
       DRAIN: if(drained && pages_closed_i && wck_disabled_i && !maintenance_urgent_i
-          && !master_pending_q && !management_i.phyupd_req && operation_q!=CH_CMD_UPDATE
+          && !phy_priority && operation_q!=CH_CMD_UPDATE
           && operation_q inside {CH_CMD_POWER_DOWN,CH_CMD_SELF_REFRESH}
           && (!extra_refresh_i || operation_q==CH_CMD_POWER_DOWN)
           && (operation_q==CH_CMD_SELF_REFRESH || refresh_budget_i>wake_limit+32'(profile_i.dram_ck_txp)+32'(profile_i.management_ck_tlp_resp)+8)
@@ -186,6 +192,14 @@ module lpddr5_mc_lifecycle (
     else if(first_fault_o==0 && failure_code!=0)
       first_fault_o<={failure_code,boot_epoch_o[7:0],profile_epoch_i[7:0],3'b0,state_q};
   end
+  // Remember the newest installed profile while it is still visible. A
+  // common reset can remove it before the destructive recovery command.
+  always_ff @(posedge clk_ck_i or negedge cold_rst_ni) begin
+    if(!cold_rst_ni) begin retired_epoch_q<=0; retired_valid_q<=0; end
+    else if(state_q!=BOOT && profile_valid_i && (!retired_valid_q || profile_epoch_i>retired_epoch_q)) begin
+      retired_epoch_q<=profile_epoch_i; retired_valid_q<=1;
+    end
+  end
   // Identity must outlive every source ledger that can still reject its reuse.
   always_ff @(posedge clk_ck_i or negedge cold_rst_ni) begin
     if(!cold_rst_ni) boot_epoch_o<=0;
@@ -195,7 +209,7 @@ module lpddr5_mc_lifecycle (
   always_ff @(posedge clk_ck_i or negedge rst_ni) begin
     if(!rst_ni) begin
       operational_q<=0;state_q<=BOOT; operation_q<=CH_CMD_NONE; elapsed_q<=0;
-      retired_epoch_q<=0; retired_valid_q<=0; boot_profile_epoch_q<=0; init_low_q<=0; boot_attested_q<=0;
+      boot_profile_epoch_q<=0; init_low_q<=0; boot_attested_q<=0;
       lp_seen_q<=0; op_started_q<=0; master_pending_q<=0; master_fresh_q<=0;
       master_age_q<=0; master_elapsed_q<=0; master_type_q<=0; master_choices_q<=0;
       master_sel_q<=0; chosen_sr_q<=0; boot_sr_q<=0; report_low_q<=0; refresh_age_q<=0;
@@ -238,7 +252,7 @@ module lpddr5_mc_lifecycle (
         BOOT_EXIT: begin self_refresh_exit_o<=boot_sr_q; elapsed_q<=0; state_q<=BOOT_WAIT; end
         BOOT_WAIT: if(elapsed_q+1>=32'(profile_i.dram_ck_txsr)) begin state_q<=QUIET; trusted_o<=1; end
         QUIET,RUN: begin
-          if(master_pending_q || management_i.phyupd_req) begin
+          if(phy_priority) begin
             state_q<=DRAIN; operation_q<=CH_CMD_NONE; elapsed_q<=0;
           end else if(command_valid_i) begin
             case(command_i)
@@ -252,8 +266,9 @@ module lpddr5_mc_lifecycle (
         end
         DRAIN: if(drained && pages_closed_i && wck_disabled_i && !maintenance_urgent_i) begin
           elapsed_q<=0; op_started_q<=0;
-          if(master_pending_q) begin
-            if(chosen_sr_q==active_ranks || refresh_budget_i>=master_limit+32'(profile_i.management_ck_tphymstr_rfsh)+8)
+          // The first sampled request edge only captures the PHY descriptor.
+          if(master_pending_q || management_i.phymstr_req) begin
+            if(master_pending_q && (chosen_sr_q==active_ranks || refresh_budget_i>=master_limit+32'(profile_i.management_ck_tphymstr_rfsh)+8))
               begin state_q<=MASTER_ENTER; syscs_state_o<=active_ranks; end
           end else if(management_i.phyupd_req || operation_q==CH_CMD_UPDATE) begin
             // Maintenance remains enabled in DRAIN until the operation can
@@ -273,7 +288,7 @@ module lpddr5_mc_lifecycle (
         end
         UPDATE: begin
           if(update_busy_i) op_started_q<=1;
-          if(update_done_i) begin state_q<=QUIET; op_started_q<=0; end
+          if(update_done_i) begin state_q<=after_phy; op_started_q<=0; end
         end
         FSP: begin
           if(fsp_busy_i) op_started_q<=1;
@@ -353,14 +368,13 @@ module lpddr5_mc_lifecycle (
             end
           end
         end
-        MASTER_RETURN: begin if(master_fresh_q) begin state_q<=chosen_sr_q==0 ? QUIET : MASTER_EXIT; end end
+        MASTER_RETURN: begin if(master_fresh_q) begin state_q<=chosen_sr_q==0 ? after_phy : MASTER_EXIT; end end
         MASTER_EXIT: begin self_refresh_exit_o<=chosen_sr_q; elapsed_q<=0; state_q<=MASTER_WAIT; end
-        MASTER_WAIT: if(elapsed_q+1>=32'(profile_i.dram_ck_txsr)) state_q<=QUIET;
+        MASTER_WAIT: if(elapsed_q+1>=32'(profile_i.dram_ck_txsr)) state_q<=after_phy;
         FAILED: if(command_valid_i && command_i==CH_CMD_RECOVER) begin
           if(!host_settled_i || !reset_confirmed_i || boot_epoch_o=='1) command_rejected_o<=1;
           else begin
             destructive_reset_o<=1;
-            if(profile_valid_i && (!retired_valid_q || profile_epoch_i>retired_epoch_q)) begin retired_epoch_q<=profile_epoch_i; retired_valid_q<=1; end
             state_q<=BOOT; trusted_o<=0; train_done_o<=0; train_request_o<=0; init_low_q<=0; boot_attested_q<=0; elapsed_q<=0;
             lp_ctrl_request_o<=0; lp_data_request_o<=0; master_ack_o<=0; syscs_state_o<=0; phy_refresh_request_o<=0;
             master_pending_q<=0; operation_q<=CH_CMD_NONE; fault_code_o<=0; op_started_q<=0;

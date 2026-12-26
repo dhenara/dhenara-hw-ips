@@ -467,6 +467,15 @@ class PerformanceTests(unittest.TestCase):
                 self.assertLessEqual(report["outstanding_max"], 64)
                 self.assertAlmostEqual(report["combined_gb_s"], 12.8 if div != 4 else 11.5712)
 
+    def test_pair_gap_in_an_otherwise_valid_schedule(self):
+        commands = witness(2)
+        # Bank 8 has a spare CA slot after its pair. A one-cycle slip here
+        # does not violate the next tRRD and must fail on adjacency alone.
+        index = next(i for i, c in enumerate(commands) if c.op == "ACT2" and c.bank == 8)
+        commands[index] = replace(commands[index], ck=commands[index].ck + 1)
+        with self.assertRaisesRegex(ValueError, "ACT pair"):
+            check(commands, 2, "read")
+
     def test_early_precharge_missing_refresh_split_collision_and_row_wrap(self):
         commands = witness(3)
         for predicate, change in [

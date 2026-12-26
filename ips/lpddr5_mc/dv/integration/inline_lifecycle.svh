@@ -79,6 +79,9 @@ task automatic inline_lifecycle_run;
   for(int n=0;n<4;n++) inline_image("quiesced",0,128*n);
   write_csr(INDEX_CONTROL,1);wait(enable);
   send_ar(0,102,0,64/BYTES);read_result(0,102,0,64/BYTES);wait_settled();
+  write_csr(INDEX_IRQ_MASK,32'h80);
+  access(0,18'(REG_OFFSET[INDEX_IRQ_STATUS]),0);
+  check(!read_data[7] && !irq,"posted late error before ownership loss");
   // Keep an already exposed successful B stable while another channel loses
   // ownership between physical data and check commit.
   drive_bready(0);before_b=b_count[1];send_aw(1,108,64,64/BYTES);inline_payload(1,64,8'h69);
@@ -96,6 +99,15 @@ task automatic inline_lifecycle_run;
   repeat(20) begin
     @(negedge clk);check(!reset_request && bvalid[1] && b[1].response==0,"reset/response before source settlement");
   end
+  // Software must see late loss even before the previously offered OKAY
+  // handshakes. Clearing it while B remains stalled must not replay it.
+  wait_status(INDEX_IRQ_STATUS,32'h80,32'h80);
+  check(irq && bvalid[1] && b[1].response==0 && b[1].id==108,"posted late error at stalled B");
+  write_csr(INDEX_IRQ_STATUS,32'h80);
+  repeat(8) @(negedge pclk);
+  access(0,18'(REG_OFFSET[INDEX_IRQ_STATUS]),0);
+  check(!read_data[7] && !irq && bvalid[1] && b[1].response==0,"posted late error replay");
+  $display("WRAPPER_POSTED_LOSS_PASS port=1 id=108 stalled=1");
   drive_bready(1);wait_b(1,108,before_b+1);wait_b(0,110,before_failed_b+1,2);wait_settled();
   for(int n=0;n<100;n++) begin @(negedge clk);if(reset_request) break;end
   check(reset_request,"dirty ECC settlement permits destructive reset request");

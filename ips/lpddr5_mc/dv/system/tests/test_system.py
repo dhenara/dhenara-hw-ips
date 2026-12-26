@@ -357,6 +357,43 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(Violation, "ready open"):
             m.command(2, 1, commands.access(False, 32, 0, 0))
 
+    def test_activation_to_access_and_refresh_boundaries(self):
+        def activated():
+            m = DramModel(PROFILES[0])
+            first, second = commands.activate(0, 1)
+            m.command(0, 1, first)
+            m.command(1, 1, second)
+            return m
+
+        # Count from ACT-2. Pair 0 is already closed, so only the rank
+        # activation limit can block its REFpb after opening bank 1.
+        access = commands.access(False, 32, 1, 0)
+        refresh = commands.maintenance("REF", 0, False)
+        with self.assertRaisesRegex(Violation, "ready open"):
+            activated().command(1 + 14, 1, access)
+        self.assertIsNotNone(activated().command(1 + 15, 1, access))
+        with self.assertRaisesRegex(Violation, "ACT to REFpb"):
+            activated().command(1 + 3, 1, refresh)
+        activated().command(1 + 4, 1, refresh)
+        activated().command(1 + 1, 2, refresh)
+
+    def test_interleaved_mask_does_not_shorten_wr32_spacing(self):
+        for gap in (6, 8):
+            with self.subTest(gap=gap):
+                m = DramModel(PROFILES[0])
+                for bank, ck in ((0, 0), (4, 8)):
+                    first, second = commands.activate(0, bank)
+                    m.command(ck, 1, first)
+                    m.command(ck + 1, 1, second)
+                m.command(40, 1, commands.access(True, 32, 0, 0))
+                m.command(42, 1, commands.access(True, 16, 4, 0, masked=True))
+                final = commands.access(True, 32, 0, 2)
+                if gap == 6:
+                    with self.assertRaisesRegex(Violation, "column/physical mask spacing"):
+                        m.command(40 + gap, 1, final)
+                else:
+                    self.assertIsNotNone(m.command(40 + gap, 1, final))
+
     def test_pin_model_write_read_and_split(self):
         phy = DigitalPhy(PROFILES[0])
         a, b = commands.activate(0, 0)

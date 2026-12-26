@@ -2,14 +2,14 @@ module lpddr5_mc_granule_adapter_tb;
   import lpddr5_mc_contract_pkg::*;
   import lpddr5_mc_channel_pkg::*;
   logic clk=0,rst_n=0,reset_adapter=0,admission=1,request_valid=0,request_ready;
-  logic physical_valid,physical_ready=0,result_valid=0,result_ready,completion_valid,completion_ready=0,drained,fault;
+  logic physical_valid,physical_split,held_split,physical_ready=0,result_valid=0,result_ready,completion_valid,completion_ready=0,drained,fault;
   lpddr5_mc_granule_t request,physical,held;
   lpddr5_mc_channel_completion_t result_value,completion,held_completion;
   logic [63:0] stale;
   lpddr5_mc_granule_adapter #(.DEPTH(4)) dut(.clk_ck_i(clk),.rst_ni(rst_n),.destructive_reset_i(reset_adapter),.admission_i(admission),
     .rank_count_i(2'd2),
     .boot_epoch_i(32'd3),.config_epoch_i(32'd7),.request_valid_i(request_valid),.request_ready_o(request_ready),.request_i(request),
-    .physical_valid_o(physical_valid),.physical_ready_i(physical_ready),.physical_o(physical),.result_valid_i(result_valid),.result_i(result_value),.result_ready_o(result_ready),
+    .physical_valid_o(physical_valid),.physical_split_o(physical_split),.physical_ready_i(physical_ready),.physical_o(physical),.result_valid_i(result_valid),.result_i(result_value),.result_ready_o(result_ready),
     .completion_valid_o(completion_valid),.completion_ready_i(completion_ready),.completion_o(completion),.drained_o(drained),.fault_o(fault),.stale_results_o(stale));
   task automatic tick; #1; clk=1; #1; clk=0; #1; endtask
   initial begin
@@ -26,6 +26,8 @@ module lpddr5_mc_granule_adapter_tb;
       request='0;request_valid=admitted<80;request.tag=64'(admitted)+1000;request.generation=16'(admitted)+1;
       request.address=40'(admitted)*64;request.row=18'(admitted/16);request.column=12'((admitted%32)*2);
       request.is_write=1'(admitted%2);request.is_64_bytes=1;request.byte_enable=64'hff00ff00ffff00ff;
+      if(admitted==13) request.byte_enable[63:32]='1;
+      if(admitted==15) request.byte_enable[31:0]='1;
       request.data={{4{64'(admitted)+64'hbb00}},{4{64'(admitted)+64'haa00}}};
       physical_ready=cycle%7<4;completion_ready=cycle%5<2;
       result_valid=0;result_value='0;selected=-1;
@@ -34,12 +36,12 @@ module lpddr5_mc_granule_adapter_tb;
         result_valid=1;result_value.identity.tag=sent[selected].tag;result_value.identity.boot_epoch=3;result_value.identity.config_epoch=7;
         result_value.is_write=sent[selected].is_write;result_value.physical_done=1;result_value.integrity_done=stage_value[selected]==1;
         n=int'(sent[selected].address/64);half_index=int'(sent[selected].address%64)/32;
-        result_value.failed=n==13 && half_index==1;
+        result_value.failed=(n==13 && half_index==1) || (n==15 && half_index==0);
         result_value.response=result_value.failed ? 2 : 0;result_value.data={8{64'(n)+64'hcca000}};
       end
       #1;
-      if(held_valid) assert(physical_valid && physical==held) else $fatal(1,"stable physical request");
-      held_valid=physical_valid && !physical_ready;held=physical;
+      if(held_valid) assert(physical_valid && physical==held && physical_split==held_split) else $fatal(1,"stable physical request");
+      held_valid=physical_valid && !physical_ready;held=physical;held_split=physical_split;
       if(held_result_valid) assert(completion_valid && completion==held_completion) else $fatal(1,"stable logical response");
       held_result_valid=completion_valid && !completion_ready;held_completion=completion;
       if(request_valid && request_ready) admitted++;
@@ -49,16 +51,17 @@ module lpddr5_mc_granule_adapter_tb;
         n=int'(physical.address/64);half_index=int'(physical.address%64)/32;
         assert(physical.column==12'((n%32)*2+half_index) && physical.row==18'(n/16)) else $fatal(1,"column/split address");
         if(physical.is_write) begin
-          assert(!physical.is_64_bytes && physical.byte_enable==(half_index==0 ? 64'hffff00ff : 64'hff00ff00)
+          assert(physical_split && !physical.is_64_bytes && physical.byte_enable==
+            (half_index==0 ? (n==15 ? 64'hffffffff : 64'hffff00ff) : (n==13 ? 64'hffffffff : 64'hff00ff00))
             && physical.data==(half_index==0 ? {256'd0,{4{64'(n)+64'haa00}}} : {256'd0,{4{64'(n)+64'hbb00}}})) else $fatal(1,"MWR16 expansion");
-        end else assert(physical.is_64_bytes && half_index==0) else $fatal(1,"read expansion");
+        end else assert(!physical_split && physical.is_64_bytes && half_index==0) else $fatal(1,"read expansion");
       end
       if(completion_valid && completion_ready) begin
         n=int'(completion.identity.tag)-1000;
         assert(n>=0 && n<80) else $fatal(1,"logical tag range");
         assert(!seen[n] && completion.identity.generation==16'(n)+1 && completion.identity.boot_epoch==3 && completion.identity.config_epoch==7
-          && completion.is_write==1'(n%2) && completion.physical_done && completion.integrity_done && completion.failed==(n==13)
-          && completion.response==(n==13 ? 2 : 0)) else $fatal(1,"logical completion/aggregation");
+          && completion.is_write==1'(n%2) && completion.physical_done && completion.integrity_done && completion.failed==(n==13 || n==15)
+          && completion.response==((n==13 || n==15) ? 2 : 0)) else $fatal(1,"logical completion/aggregation");
         if(!completion.is_write) assert(completion.data=={8{64'(n)+64'hcca000}}) else $fatal(1,"read payload");
         seen[n]=1;completed++;
       end

@@ -11,11 +11,12 @@ package lpddr5_mc_axi_pkg;
   typedef struct packed {
     logic revoke;
     logic [63:0] mask;
-    logic [31:0] token, boot_epoch, config_epoch;
+    logic [63:0] token;
+    logic [31:0] boot_epoch, config_epoch;
   } lpddr5_mc_axi_lease_command_t;
   typedef struct packed {
     lpddr5_mc_axi_lease_command_t command;
-    logic [31:0] accepted_next_sequence;
+    logic [63:0] accepted_next_sequence;
   } lpddr5_mc_axi_lease_ack_t;
 
   // Every valid AXI burst is contained in a page; admitted region boundaries

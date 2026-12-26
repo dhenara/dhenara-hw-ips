@@ -95,7 +95,7 @@ def check(commands: list[Command], periods: int, direction: str, service_div: in
         cas.add(c.ck)
         if c.ck < blocked_until:
             raise ValueError("command during reserved maintenance/recovery")
-        if act1 and (c.op != "ACT2" or c.bank != act1.bank or not 1 <= c.ck - act1.ck <= 8):
+        if act1 and (c.op != "ACT2" or c.bank != act1.bank or c.ck != act1.ck + 1):
             raise ValueError("ACT pair deadline/intervening command")
         if c.op == "REF":
             if opened or c.ck - last_pre < 17 or c.ck - last_ref > 3124:

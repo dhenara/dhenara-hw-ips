@@ -240,17 +240,19 @@ class DramModel:
                 self.mr[rank][first.operand] = c.operand
                 self.last_mr[rank] = ("MRW", at)
                 return None
+            # The reserved ACT-1 edge selects the bank. ACT-2 supplies
+            # the final row bits and starts every activation timer.
             bank = self.banks[rank][first.bank]
-            require(bank.row is None and start >= bank.ready and start - bank.act >= d["trc"], "ACT bank recovery")
+            require(bank.row is None and at >= bank.ready and at - bank.act >= d["trc"], "ACT bank recovery")
             history = self.act_history[rank]
-            require(not history or start - history[-1] >= d["trrd"], "tRRD")
-            while history and start - history[0] >= d["tfaw"]:
+            require(not history or at - history[-1] >= d["trrd"], "tRRD")
+            while history and at - history[0] >= d["tfaw"]:
                 history.popleft()
             require(len(history) < 4, "tFAW")
-            history.append(start)
+            history.append(at)
             self.maintenance.activate(rank, first.bank)
-            bank.row, bank.act = first.operand | c.operand, start
-            bank.pre_after = start + d["tras_min"]
+            bank.row, bank.act = first.operand | c.operand, at
+            bank.pre_after = at + d["tras_min"]
             return None
         require(c.kind not in ("ACT2", "MRW2"), "orphan pair completion")
         if self.sync and self.sync[2] in (1, 2):

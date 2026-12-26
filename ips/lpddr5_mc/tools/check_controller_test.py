@@ -14,6 +14,19 @@ import check_controller
 
 
 class PublicMakeSelectionTests(unittest.TestCase):
+    def test_host_deadline_covers_the_serial_child_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            host = check_controller.plan(Path(scratch), "test", "owning")[0]
+            self.assertEqual(host["name"], "host-foundation")
+            child = json.loads(
+                subprocess.check_output(
+                    [*host["argv"], "--dry-run"],
+                    cwd=check_controller.REPO,
+                    env=dict(os.environ, DHENARA_AGENT_TOOL_STORAGE_ROOT=scratch),
+                )
+            )
+            self.assertGreater(host["timeout_seconds"], sum(p["timeout_seconds"] for p in child["phases"]))
+
     def test_check_inventory_matches_native_connected_plan_and_channel_testbenches(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "inventory file.json"

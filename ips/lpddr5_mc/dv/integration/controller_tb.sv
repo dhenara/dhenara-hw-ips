@@ -306,6 +306,9 @@ module controller_tb #(
     $fclose(stream);staging_image[INDEX_FSP_VALID]=7;
     staging_image[INDEX_MODE][10:8]=3'(SERVICE_DIV);
     if(ECC_BOUNDARY) staging_image[INDEX_MODE][4]=1'(eb_posted);
+    // The inline recovery case also observes a posted OKAY through loss
+    // of ownership. The connected host still waits for integrity.
+    if(INLINE_LIFECYCLE) staging_image[INDEX_MODE][4]=1;
     if(INLINE_LIFECYCLE || WRAPPER_MANAGEMENT) begin
       staging_image[INDEX_MODE][1]=1;
       // Publication requires every enabled region to agree with MODE's ECC

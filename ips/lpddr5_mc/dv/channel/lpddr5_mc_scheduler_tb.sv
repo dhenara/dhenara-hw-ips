@@ -3,24 +3,24 @@ module lpddr5_mc_scheduler_tb;
   import lpddr5_mc_channel_pkg::*;
   logic clk=0,rst_n=0,abort_request=0,admission=1,issue_enable=1;
   lpddr5_mc_channel_config_t cfg;
-  logic request_valid=0,request_ready,launch_valid,launch_ready=1;
+  logic request_valid=0,request_split=0,request_ready,launch_valid,launch_ready=1;
   lpddr5_mc_granule_t request,launch;
   lpddr5_mc_ca_t ca;
   lpddr5_mc_event_t event_value;
   logic sync,sync_write,sync_rank,wck_disabled=1,wck_reusable=0,wck_rank=0,wck_write=0;
-  logic drained,pair_pending,fault,maintenance_valid=0,maintenance_rfm=0,maintenance_rank=0;
+  logic drained,pair_pending,fault,maintenance_valid=0,maintenance_rfm=0,maintenance_rank=0,maintenance_all=1;
   logic maintenance_ready,pages_closed,rows_closed,stop_requested,close_requested=0;
   logic [63:0] accepted,issued,replayed,max_wait;
   logic unused_debug;
   assign unused_debug=^{event_value,pair_pending,accepted,issued,replayed,sync_rank,stop_requested,rows_closed,max_wait};
   lpddr5_mc_scheduler #(.QUEUE_DEPTH(16)) dut (
     .clk_ck_i(clk),.rst_ni(rst_n),.abort_i(abort_request),.config_i(cfg),.admission_i(admission),.issue_enable_i(issue_enable),.command_enable_i(1'b1),
-    .request_valid_i(request_valid),.request_ready_o(request_ready),.request_i(request),
+    .request_valid_i(request_valid),.request_split_i(request_split),.request_ready_o(request_ready),.request_i(request),
     .launch_valid_o(launch_valid),.launch_ready_i(launch_ready),.launch_o(launch),.ca_o(ca),.event_o(event_value),
     .sync_o(sync),.sync_write_o(sync_write),.sync_rank_o(sync_rank),.wck_disabled_i(wck_disabled),
     .wck_reusable_i(wck_reusable),.wck_rank_i(wck_rank),.wck_write_i(wck_write),
     .drained_o(drained),.pair_pending_o(pair_pending),.fault_o(fault),.maintenance_valid_i(maintenance_valid),
-    .maintenance_all_i(1'b1),.maintenance_pair_i(3'd0),.activate_allowed_i('1),.close_i(close_requested),.stop_requested_o(stop_requested),.maintenance_rfm_i(maintenance_rfm),.maintenance_rank_i(maintenance_rank),.maintenance_ready_o(maintenance_ready),
+    .maintenance_all_i(maintenance_all),.maintenance_pair_i(3'd0),.activate_allowed_i('1),.close_i(close_requested),.stop_requested_o(stop_requested),.maintenance_rfm_i(maintenance_rfm),.maintenance_rank_i(maintenance_rank),.maintenance_ready_o(maintenance_ready),
     .pages_closed_o(pages_closed),.rows_closed_o(rows_closed),.accepted_o(accepted),.issued_o(issued),.replayed_o(replayed),.max_wait_o(max_wait));
   task automatic tick;
     #1; clk=1; #1; clk=0; #1;
@@ -218,7 +218,7 @@ module lpddr5_mc_scheduler_tb;
     if(minimum_ck==0) assert(write_ck-read_ck<256) else $fatal(1,"zero minimum blocked derived safe turnaround");
   endtask
   task automatic policy_setup;
-    rst_n=0;request_valid=0;issue_enable=0;cfg='0;request='0;tick();rst_n=1;
+    request_split=0;rst_n=0;request_valid=0;issue_enable=0;cfg='0;request='0;tick();rst_n=1;
     cfg.profile=fixture_profile(0,0,0,1,0,0);cfg.profile.ranks=1;
     cfg.service_div=1;cfg.age_tick_div=8;cfg.read_urgent_age=16'hffff;cfg.write_urgent_age=16'hffff;
     cfg.read_weight=16'hffff;cfg.write_weight=16'hffff;cfg.bw_window=3000;
@@ -363,6 +363,241 @@ module lpddr5_mc_scheduler_tb;
     assert(second_ck-first_ck==8) else $fatal(1,"BG startup cadence div=%0d write=%0d phase=%0d gap=%0d",divisor_value,write_value,phase_offset,second_ck-first_ck);
     $display("PENDING_ACCESS_STARTUP_PASS div=%0d write=%0d phase=%0d gap=%0d",divisor_value,write_value,phase_offset,second_ck-first_ck);
   endtask
+  // Same open bank, distinct columns and continuous data credit. Change
+  // only the following strobe to isolate the MWR fence from ordinary tCCD.
+  task automatic write_to_mask_case(input bit first_bl32, next_masked, output int gap);
+    int first_ck;
+    bit sync_now;
+    policy_setup();wck_write=1;
+    for(int n=0;n<2;n++) begin
+      request='0;request.tag=64'(n)+1;request.is_write=1;
+      request.is_64_bytes=n==0 && first_bl32;
+      request.byte_enable=request.is_64_bytes ? '1 : 64'h0000_0000_ffff_ffff;
+      if(n==1 && next_masked) request.byte_enable[0]=0;
+      request.column=12'(n*2);request.address=40'(n*64);
+      request_valid=1;#1;assert(request_ready) else $fatal(1,"write-spacing admission");tick();
+    end
+    request_valid=0;issue_enable=1;first_ck=-1;gap=-1;
+    for(int cycle=0;cycle<100;cycle++) begin
+      #1;sync_now=sync;
+      if(launch_valid) begin
+        assert(ca.cs==1 && ca.address[10:7]==0 && launch.is_write)
+          else $fatal(1,"write-spacing rank/bank/direction");
+        if(first_ck<0) begin
+          assert(launch.tag==1 && ca.address[2:0]==(first_bl32 ? 4 : 6))
+            else $fatal(1,"missing ordinary predecessor");
+          first_ck=cycle;
+        end else begin
+          assert(launch.tag==2 && ca.address[2:0]==(next_masked ? 2 : 6))
+            else $fatal(1,"wrong successor opcode or tag");
+          gap=cycle-first_ck;
+        end
+      end
+      tick();if(sync_now) begin wck_disabled=0;wck_reusable=1;end
+      assert(!fault) else $fatal(1,"write-spacing fault");
+      if(gap>=0) break;
+    end
+    assert(gap>0 && drained && issued==2) else $fatal(1,"write-spacing progress");
+    $display("SAME_BANK_WRITE first_bl32=%0b next_masked=%0b first_ck=%0d gap=%0d",first_bl32,next_masked,first_ck,gap);
+  endtask
+  // A masked 64-byte write becomes two MWR16s. The first fits in the
+  // split gap of a WR32 in another group. Free DQ after six CK does not
+  // discharge that group's eight-CK column constraint.
+  task automatic interleaved_column_case(output int gap);
+    int completed,first_ck,masked_ck;
+    bit sync_now;
+    policy_setup();wck_write=1;
+    for(int n=0;n<4;n++) begin
+      request='0;request.tag=64'(n)+1;request.is_write=1;
+      request.is_64_bytes=n==0 || n==3;
+      request_split=!request.is_64_bytes;
+      // A fully enabled upper half must still wait for the MWR16 deadline.
+      request.byte_enable=request.is_64_bytes ? '1 : (n==2 ? 64'h0000_0000_ffff_ffff : 64'h0000_0000_ffff_fffe);
+      request.bank_group=request.is_64_bytes ? 0 : 1;
+      request.column=n==3 ? 2 : n==2 ? 1 : 0;
+      request.address=(40'(request.bank_group)<<13) | (40'(request.column)<<5);
+      request_valid=1;#1;assert(request_ready) else $fatal(1,"interleaved column admission");tick();
+    end
+    // Let both ACT pairs mature before granting data credit.
+    request_valid=0;issue_enable=1;launch_ready=0;
+    repeat(48) begin
+      #1;assert(!launch_valid && !sync && !fault) else $fatal(1,"interleaved column credit");
+      tick();
+    end
+    launch_ready=1;completed=0;first_ck=-1;masked_ck=-1;gap=-1;
+    for(int cycle=0;cycle<100;cycle++) begin
+      #1;sync_now=sync;
+      if(launch_valid) begin
+        assert(ca.cs==1 && launch.is_write) else $fatal(1,"interleaved column rank/direction");
+        case(completed)
+          0: begin
+            assert(launch.tag==1 && ca.address[10:7]==0 && ca.address[2:0]==4)
+              else $fatal(1,"missing opening BG0 WR32");
+            first_ck=cycle;
+          end
+          1: begin
+            assert(launch.tag==2 && ca.address[10:7]==4 && ca.address[2:0]==2 && cycle-first_ck==2)
+              else $fatal(1,"BG1 MWR16 missed WR32 split gap");
+            masked_ck=cycle;
+          end
+          2: begin
+            assert(launch.tag==4 && ca.address[10:7]==0 && ca.address[2:0]==4)
+              else $fatal(1,"missing second BG0 WR32");
+            gap=cycle-first_ck;
+          end
+          3: assert(launch.tag==3 && ca.address[10:7]==4 && ca.address[2:0]==2 && cycle-masked_ck>=16)
+            else $fatal(1,"second masked half or tCCDMW");
+          default: $fatal(1,"duplicate interleaved column command");
+        endcase
+        completed++;
+      end
+      tick();if(sync_now) begin wck_disabled=0;wck_reusable=1;end
+      assert(!fault) else $fatal(1,"interleaved column fault");
+      if(completed==4) break;
+    end
+    assert(completed==4 && drained) else $fatal(1,"interleaved column progress");
+    $display("INTERLEAVED_COLUMN BG0_WR32=%0d BG1_MWR16=%0d BG0_WR32_gap=%0d minimum=8",first_ck,masked_ck,gap);
+  endtask
+  // Pair 0 (banks 0 and 8) is closed. Its REFpb can still be constrained
+  // by the ACT-2 that just opened bank 1 on the same rank.
+  task automatic act_to_refresh_case(input bit other_rank,output int gap);
+    int act1_ck,act2_ck;
+    policy_setup();cfg.profile.ranks=2;maintenance_all=0;maintenance_rank=other_rank;wck_write=0;
+    request='0;request.tag=1;request.is_64_bytes=1;request.byte_enable='1;
+    request.bank=1;request.address=40'h800;
+    request_valid=1;#1;assert(request_ready) else $fatal(1,"ACT to REFpb admission");tick();
+    request_valid=0;issue_enable=1;act1_ck=-1;act2_ck=-1;gap=-1;
+    for(int cycle=0;cycle<100;cycle++) begin
+      #1;
+      if(ca.cs!=0) begin
+        assert(ca.cs==(act2_ck<0 ? 2'b01 : 2'b01<<other_rank) && !launch_valid)
+          else $fatal(1,"ACT to REFpb unexpected traffic");
+        if(act1_ck<0) begin
+          assert(ca.address[2:0]==7 && ca.address[10:7]==1) else $fatal(1,"missing bank 1 ACT-1");
+          act1_ck=cycle;
+        end else if(act2_ck<0) begin
+          assert(cycle==act1_ck+1 && ca.address[2:0]==3 && maintenance_valid && !maintenance_ready)
+            else $fatal(1,"pending REFpb displaced ACT-2");
+          act2_ck=cycle;
+        end else begin
+          assert(maintenance_valid && maintenance_ready && ca.address==14'd56)
+            else $fatal(1,"missing REFpb pair 0 handshake");
+          gap=cycle-act2_ck;
+        end
+      end else assert(!maintenance_ready) else $fatal(1,"REFpb accepted without command");
+      tick();assert(!fault) else $fatal(1,"ACT to REFpb fault");
+      if(cycle==act1_ck) begin issue_enable=0;maintenance_valid=1;end
+      if(gap>=0) break;
+    end
+    assert(gap>0) else $fatal(1,"ACT to REFpb progress");
+    maintenance_valid=0;maintenance_all=1;maintenance_rank=0;issue_enable=1;
+    $display("ACT_TO_REFPB ACT2=%0d REFpb_gap=%0d other_rank=%0d",act2_ck,gap,other_rank);
+  endtask
+  // TIM-009. REFab targets both members of pair 0 and has a single CA slot.
+  // This probe does not depend on which ACT half ends tRFCpb.
+  task automatic pair_recovery_case(input bit rank_value);
+    logic [1:0] cs;
+    policy_setup();cfg.profile.ranks=2;maintenance_rank=rank_value;
+    cs=2'b01<<rank_value;
+    maintenance_rfm=0;maintenance_all=0;maintenance_valid=1;
+    #1;
+    assert(maintenance_ready && ca.cs==cs && ca.address==14'h0038)
+      else $fatal(1,"missing initial REFpb on rank %0d",rank_value);
+    tick();maintenance_all=1;
+    for(int gap=1;gap<=96;gap++) begin
+      #1;
+      if(gap<96) begin
+        assert(ca.cs==0 && !maintenance_ready && !pages_closed)
+          else $fatal(1,"early REFpb recovery rank=%0d gap=%0d",rank_value,gap);
+      end else begin
+        assert(pages_closed && maintenance_ready && ca.cs==cs && ca.address==14'h2038)
+          else $fatal(1,"REFab missing at REFpb+96 rank=%0d",rank_value);
+      end
+      tick();assert(!fault) else $fatal(1,"REFpb recovery fault");
+    end
+    maintenance_valid=0;maintenance_rank=0;
+    $display("REFPB_RECOVERY rank=%0d blocked_through=95 REFab_gap=96",rank_value);
+  endtask
+
+  // TIM-008. Compare the isolated WR32 with an otherwise identical run
+  // containing a shorter WR16 in its split gap. This checks the local
+  // history policy without making the isolated issue latency a DRAM rule.
+  task automatic interleaved_wtr_case(input bit link_ecc,short_path,interleave,output int gap);
+    int first_ck,writes,min_gap;
+    bit sync_now;
+    logic [3:0] read_bank;
+    policy_setup();cfg.profile=fixture_profile(0,0,link_ecc,1,0,0);cfg.profile.ranks=1;
+    cfg.write_high=1;wck_write=1;launch_ready=0;
+    // Open a distinct read bank first so tRCD cannot hide a lost deadline.
+    read_bank=short_path ? 4'd9 : 4'd1;
+    request='0;request.tag=3;request.is_64_bytes=1;request.byte_enable='1;
+    request.bank_group=read_bank[3:2];request.bank=read_bank[1:0];
+    request.address=40'(read_bank)<<11;
+    request_valid=1;#1;assert(request_ready) else $fatal(1,"tWTR read admission");tick();
+    request_valid=0;issue_enable=1;
+    repeat(32) begin
+      #1;assert(!sync && !launch_valid && !fault) else $fatal(1,"tWTR read credit");
+      tick();
+    end
+    issue_enable=0;
+    for(int n=0;n<(interleave ? 2 : 1);n++) begin
+      request='0;request.tag=64'(n)+1;request.is_write=1;request.is_64_bytes=n==0;
+      request.byte_enable='1;request.bank_group=2'(n);request.address=40'(n)<<13;
+      request_valid=1;#1;assert(request_ready) else $fatal(1,"tWTR write admission");tick();
+    end
+    request_valid=0;issue_enable=1;
+    repeat(48) begin
+      #1;assert(!sync && !launch_valid && !fault) else $fatal(1,"tWTR write credit");
+      tick();
+    end
+    // WL9 plus the six-CK physical span gives a lower bound for either
+    // destination. The control run measures the full scheduler delay.
+    min_gap=9+6+(short_path ? (link_ecc ? 9 : 5) : (link_ecc ? 13 : 10));
+    launch_ready=1;first_ck=-1;writes=0;gap=-1;
+    for(int cycle=0;cycle<100;cycle++) begin
+      // Supply the same WCK handoff in both runs after both data segments.
+      if(first_ck>=0 && cycle-first_ck==19) begin wck_disabled=1;wck_reusable=0;wck_write=0;end
+      #1;sync_now=sync;
+      if(launch_valid) begin
+        assert(ca.cs==1) else $fatal(1,"tWTR rank");
+        if(launch.is_write) begin
+          if(writes==0) begin
+            assert(launch.tag==1 && ca.address[10:7]==0 && ca.address[3:0]==4)
+              else $fatal(1,"tWTR missing BG0 WR32");
+            first_ck=cycle;
+          end else begin
+            assert(interleave && writes==1 && launch.tag==2 && cycle-first_ck==2
+              && ca.address[10:7]==4 && ca.address[2:0]==6)
+              else $fatal(1,"tWTR missed BG1 WR16 at WR32+2");
+          end
+          writes++;
+        end else begin
+          gap=cycle-first_ck;
+          assert(writes==(interleave ? 2 : 1) && launch.tag==3 && ca.address[10:7]==read_bank
+            && ca.address[2:0]==5 && gap>=min_gap)
+            else $fatal(1,"tWTR read bank=%0d writes=%0d gap=%0d minimum=%0d",read_bank,writes,gap,min_gap);
+        end
+      end
+      tick();
+      if(sync_now) begin wck_disabled=0;wck_reusable=1;end
+      assert(!fault) else $fatal(1,"tWTR scheduler fault");
+      if(gap>=0) break;
+    end
+    assert(gap>0 && drained && issued==(interleave ? 3 : 2)) else $fatal(1,"tWTR progress");
+    $display("WTR_HISTORY link=%0b short_path=%0b interleave=%0b gap=%0d",link_ecc,short_path,interleave,gap);
+  endtask
+
+  task automatic check_wtr_history(input bit link_ecc);
+    int long_control,short_control,long_gap,short_gap;
+    interleaved_wtr_case(link_ecc,0,0,long_control);
+    interleaved_wtr_case(link_ecc,0,1,long_gap);
+    interleaved_wtr_case(link_ecc,1,0,short_control);
+    interleaved_wtr_case(link_ecc,1,1,short_gap);
+    assert(long_control>short_control && long_gap==long_control && short_gap==short_control)
+      else $fatal(1,"tWTR history link=%0b long=%0d/%0d short=%0d/%0d (control/interleaved)",
+        link_ecc,long_control,long_gap,short_control,short_gap);
+  endtask
+
   // A rank-wide PRE also targets a closed bank still recovering from PREpb.
   // Produce the first PRE through ordinary idle policy, then request closure
   // while another bank is open. Check emitted commands rather than timer RAM.
@@ -409,7 +644,24 @@ module lpddr5_mc_scheduler_tb;
     $display("PRECHARGE_RECOVERY_PASS mode=%0d gap=%0d",mode_value,all_ck-single_ck);
   endtask
   initial begin
+    int column_gap,refresh_gap,other_rank_gap;
+    int wr16_gap,wr32_gap,wr16_mask_gap,wr32_mask_gap;
     cfg='0; request='0;
+    pair_recovery_case(0);pair_recovery_case(1);
+    check_wtr_history(0);check_wtr_history(1);
+    write_to_mask_case(0,0,wr16_gap);
+    write_to_mask_case(1,0,wr32_gap);
+    write_to_mask_case(0,1,wr16_mask_gap);
+    write_to_mask_case(1,1,wr32_mask_gap);
+    assert(wr16_gap==4 && wr32_gap==8 && wr16_mask_gap==16 && wr32_mask_gap==20)
+      else $fatal(1,"WR16/WR32 to WR16 gaps=%0d/%0d expected 4/8, to MWR16 gaps=%0d/%0d expected 16/20",
+        wr16_gap,wr32_gap,wr16_mask_gap,wr32_mask_gap);
+    interleaved_column_case(column_gap);
+    act_to_refresh_case(0,refresh_gap);
+    act_to_refresh_case(1,other_rank_gap);
+    assert(other_rank_gap==1) else $fatal(1,"unrelated rank delayed REFpb by %0d CK",other_rank_gap);
+    assert(column_gap>=8 && refresh_gap==4)
+      else $fatal(1,"scheduler timing: BG0 WR32 gap=%0d minimum=8, ACT-2 to REFpb gap=%0d expected=4",column_gap,refresh_gap);
     for(int divisor_value=1;divisor_value<=4;divisor_value*=2)
       for(int write_value=0;write_value<2;write_value++)
         for(int phase_offset=0;phase_offset<divisor_value;phase_offset++)

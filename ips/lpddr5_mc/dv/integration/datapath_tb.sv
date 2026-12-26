@@ -5,6 +5,7 @@ module datapath_tb #(
   parameter int AXI_STRESS=0,AXI_OVERLAP=0,ECC_COMPOSITION=0,AXI_EXTENDED=0
 );
   import lpddr5_mc_contract_pkg::*;
+  logic [PORTS-1:0] unused_posted_late_toggle;
   import lpddr5_mc_host_pkg::*;
   import lpddr5_mc_channel_pkg::*;
   localparam int BYTES=DATA_BITS/8;
@@ -69,7 +70,7 @@ module datapath_tb #(
     .ID_BITS(ID_BITS),.ADDRESS_BITS(ADDRESS_BITS)) dut (
     .clk_ck_i(clk),.rst_ni(rst_n),.cold_rst_ni(rst_n || (|axi_rst_n)),.enable_i(enable),.fatal_i(fatal),.recover_i(recover),.rearm_i(rearm),
     .host_config_valid_i(cfg_valid),.host_config_ready_o(cfg_ready),.host_config_i(host_cfg),.rearm_ready_o(rearm_ready),
-    .initialized_o(initialized),.host_config_valid_o(host_cfg_valid),.host_fault_o(host_fault),.host_settled_o(settled),.late_error_o(late_error),.stale_completions_o(stale),
+    .initialized_o(initialized),.host_config_valid_o(host_cfg_valid),.host_fault_o(host_fault),.host_settled_o(settled),.late_error_o(late_error),.posted_late_toggle_o(unused_posted_late_toggle),.stale_completions_o(stale),
     .axi_clk_i(axi_clk[PORTS-1:0]),.axi_rst_ni(axi_rst_n),.awvalid_i(awvalid),.arvalid_i(arvalid),.wvalid_i(wvalid),.awready_o(awready),.arready_o(arready),.wready_o(wready),
     .aw_i(aw),.ar_i(ar),.w_i(wd),.bvalid_o(bvalid),.rvalid_o(rvalid),.bready_i(bready),.rready_i(rready),.b_o(b),.r_o(r),
     .channel_config_i(cfg),.mailbox_i(mailbox_value),.command_valid_i(command_valid),.command_i(command),.command_ready_o(command_ready),.command_rejected_o(command_rejected),

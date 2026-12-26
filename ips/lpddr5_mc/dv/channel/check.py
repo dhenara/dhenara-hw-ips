@@ -50,7 +50,7 @@ def main() -> None:
     )
     parser.add_argument("--trace-epochs", action="store_true")
     parser.add_argument("--per-bank-refresh", action="store_true")
-    parser.add_argument("--channel-case", type=int, choices=range(10), default=0)
+    parser.add_argument("--channel-case", type=int, choices=range(11), default=0)
     parser.add_argument("--channel-observer", action="store_true")
     parser.add_argument(
         "--prepare-observer", action="store_true", help="focused units and channel TB lint only; never simulate"

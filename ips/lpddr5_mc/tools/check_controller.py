@@ -18,6 +18,8 @@ from process_group import RunInterrupted, run_group
 
 REPO = Path(__file__).resolve().parents[3]
 IP = REPO / "ips/lpddr5_mc"
+sys.path.insert(0, str(REPO))
+from ips.lpddr5_mc.dv.host.check import phases as host_phases  # noqa: E402
 
 
 def source() -> dict:
@@ -62,12 +64,14 @@ def plan(evidence: Path, name: str, suite: str) -> list[dict]:
     if suite in ("all", "owning"):
         # The host aggregate includes the complete foundation gate once.
         report = evidence / "host-foundation/report.json"
+        # Keep each child deadline and leave time to persist all serial phase results.
+        host_budget = sum(phase.timeout_seconds for phase in host_phases(report, name + "-host", Path(".")))
         add(
             "host-foundation",
             "dv/host/check.py",
             ["--report", str(report), "--build-subdir", name + "-host"],
             report,
-            1800,
+            int(host_budget) + 300,
         )
         for label, extra in (("channel", []), ("channel-refpb", ["--family", "channel", "--per-bank-refresh"])):
             report = evidence / label / "report.json"

@@ -81,7 +81,7 @@ module lpddr5_mc_channel #(
   logic maintenance_valid,maintenance_ready,maintenance_rank,maintenance_rfm,maintenance_all;
   logic [2:0] maintenance_pair;
   logic [1:0][7:0] activate_allowed;
-  logic maintenance_urgent,maintenance_fault,maintenance_per_bank,extra_refresh,mr4_request,zq_request,mr4_done,zq_done;
+  logic maintenance_urgent,maintenance_fault,maintenance_recovery_required,maintenance_per_bank,extra_refresh,mr4_request,zq_request,mr4_done,zq_done;
   logic [31:0] refresh_budget,maintenance_diagnostic;
   logic [4:0] thermal,temperature;
   logic temperature_valid;
@@ -122,7 +122,8 @@ module lpddr5_mc_channel #(
   logic unused_debug;
   assign unused_debug=^{backend_accepted,stale_q,feedback_valid_i,feedback_i,first_fault,maintenance_diagnostic,thermal,
     register_result_value,register_result_rank,register_result_zq,register_result_address,frozen_target,fsp_clock_done,first_error,inline_corrected,inline_uncorrectable};
-  assign external_fault=force_fault_i || config_fault || backend_fault || inline_fault || maintenance_fault || register_fault_q || notification_overflow;
+  assign external_fault=force_fault_i || config_fault || backend_fault || inline_fault || maintenance_fault || register_fault_q || notification_overflow
+    || maintenance_recovery_required;
   assign fsp_ready_o=fsp_target_ready;
   assign fsp_declined_o=fsp_declined;
   assign epochs_match=request_boot_epoch_i==boot_epoch && request_config_epoch_i==committed_epoch_o;
@@ -183,7 +184,7 @@ module lpddr5_mc_channel #(
     end
   end
   lpddr5_mc_channel_config #(.CHANNEL_INDEX(CHANNEL_INDEX)) configuration (
-    .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.destructive_reset_i(destructive_reset),.discard_prepared_i(fsp_declined),.boot_epoch_i(boot_epoch),
+    .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.cold_rst_ni,.destructive_reset_i(destructive_reset),.discard_prepared_i(fsp_declined),.boot_epoch_i(boot_epoch),
     .drained_i(config_drained),.config_i(config_i),.mailbox_i(mailbox_i),.prepared_valid_o(prepared_valid_o),.prepare_error_o(prepare_error_o),
     .prepared_epoch_o(prepared_epoch_o),.committed_epoch_o(committed_epoch_o),.active_valid_o(active_valid),.fault_o(config_fault),.prepared_o(prepared),.active_o(active));
   lpddr5_mc_inline #(.POISON_DEPTH(DEPTH),.CHANNEL_INDEX(CHANNEL_INDEX)) inline_ecc (
@@ -207,12 +208,12 @@ module lpddr5_mc_channel #(
     .drained_o(backend_drained),.pin_drained_o(pin_drained),.integrity_drained_o(integrity_drained),.pages_closed_o(pages_closed),.rows_closed_o(rows_closed),.wck_disabled_o(wck_disabled),.fault_o(backend_fault),
     .accepted_o(backend_accepted),.issued_o(issued),.replayed_o(replayed),.max_wait_o(scheduler_max_wait));
   lpddr5_mc_maintenance maintenance (
-    .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.destructive_reset_i(destructive_reset),.start_i(maintenance_start),.profile_i(active.profile),.per_bank_i(PER_BANK_REFRESH),.event_i(event_value),
+    .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.cold_rst_ni,.destructive_reset_i(destructive_reset),.start_i(maintenance_start),.profile_i(active.profile),.per_bank_i(PER_BANK_REFRESH),.event_i(event_value),
     .pins_idle_i(pin_drained && rows_closed && wck_disabled),
     .temperature_valid_i(temperature_valid),.temperature_i(temperature),.self_refresh_enter_i(sr_enter),.self_refresh_exit_i(sr_exit),.external_refresh_i(external_refresh),.external_refresh_age_i(external_refresh_age),
     .rank_refresh_budget_o(rank_refresh_budget),.external_refresh_recovered_o(external_refresh_recovered),.self_refresh_request_i(extra_service),
     .request_valid_o(maintenance_valid),.request_ready_i(maintenance_ready),.request_rank_o(maintenance_rank),.request_rfm_o(maintenance_rfm),.request_all_o(maintenance_all),.request_pair_o(maintenance_pair),
-    .activate_allowed_o(activate_allowed),.urgent_o(maintenance_urgent),.fault_o(maintenance_fault),.extra_pending_o(extra_refresh),.refresh_budget_o(refresh_budget),.effective_per_bank_o(maintenance_per_bank),.effective_profile_o(effective_profile),
+    .activate_allowed_o(activate_allowed),.urgent_o(maintenance_urgent),.fault_o(maintenance_fault),.recovery_required_o(maintenance_recovery_required),.extra_pending_o(extra_refresh),.refresh_budget_o(refresh_budget),.effective_per_bank_o(maintenance_per_bank),.effective_profile_o(effective_profile),
     .mr4_request_o(mr4_request),.zq_request_o(zq_request),.mr4_done_i(mr4_done),.zq_done_i(zq_done),.thermal_o(thermal),.diagnostic_o(maintenance_diagnostic));
   lpddr5_mc_update update_engine (
     .clk_ck_i(clk_ck_i),.rst_ni(rst_ni),.destructive_reset_i(destructive_reset),.profile_i(effective_profile),.controller_request_i(update_request),
@@ -297,13 +298,19 @@ module lpddr5_mc_channel #(
     occurrences[2].error.channel_index=1'(CHANNEL_INDEX);occurrences[2].error.uncorrectable=1;
     for(int p=0;p<3;p++) occurrence_valid[p]=|occurrences[p].events || occurrences[p].error_valid;
   end
+  // The source fault and notification queue both survive common reset.
+  // Retain the edge detector too, so a held fault is counted only once.
+  always_ff @(posedge clk_ck_i or negedge cold_rst_ni) begin
+    if(!cold_rst_ni) maintenance_fault_q<=0;
+    else maintenance_fault_q<=maintenance_fault;
+  end
   always_ff @(posedge clk_ck_i or negedge rst_ni) begin
     if(!rst_ni) begin
       train_request_q<=0;train_done_q<=0;config_valid_q<=0;quiescent_q<=0;notification_epoch_q<=0;
-      config_fault_q<=0;dfi_fault_q<=0;maintenance_fault_q<=0;notification_temperature_q<=1;
+      config_fault_q<=0;dfi_fault_q<=0;notification_temperature_q<=1;
     end else begin
       train_request_q<=train_request;train_done_q<=train_done;config_valid_q<=active_valid;quiescent_q<=life_state==1;
-      notification_epoch_q<=committed_epoch_o;config_fault_q<=config_fault;dfi_fault_q<=dfi_fault;maintenance_fault_q<=maintenance_fault;
+      notification_epoch_q<=committed_epoch_o;config_fault_q<=config_fault;dfi_fault_q<=dfi_fault;
       if(temperature_valid) notification_temperature_q<=temperature;
     end
   end

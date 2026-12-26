@@ -20,7 +20,7 @@ module lpddr5_mc_fairness_tb;
   lpddr5_mc_scheduler #(.QUEUE_DEPTH(64)) dut (
     .clk_ck_i(clk),.rst_ni(rst_n),.abort_i(1'b0),.config_i(cfg),
     .admission_i(1'b1),.issue_enable_i(issue_enable),.command_enable_i(1'b1),
-    .request_valid_i(request_valid),.request_ready_o(request_ready),.request_i(request),
+    .request_valid_i(request_valid),.request_split_i(1'b0),.request_ready_o(request_ready),.request_i(request),
     .launch_valid_o(launch_valid),.launch_ready_i(launch_ready),.launch_o(launch),
     .ca_o(ca),.event_o(event_value),.sync_o(sync),.sync_write_o(sync_write),.sync_rank_o(sync_rank),
     .wck_disabled_i(1'b1),.wck_reusable_i(1'b0),.wck_rank_i(1'b0),.wck_write_i(1'b0),

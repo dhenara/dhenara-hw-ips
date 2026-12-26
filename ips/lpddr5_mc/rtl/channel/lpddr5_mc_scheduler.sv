@@ -7,7 +7,7 @@ module lpddr5_mc_scheduler #(
   input logic clk_ck_i, rst_ni, abort_i,
   input lpddr5_mc_channel_pkg::lpddr5_mc_channel_config_t config_i,
   input logic admission_i, issue_enable_i, command_enable_i,
-  input logic request_valid_i,
+  input logic request_valid_i, request_split_i,
   output logic request_ready_o,
   input lpddr5_mc_contract_pkg::lpddr5_mc_granule_t request_i,
   output logic launch_valid_o,
@@ -35,7 +35,7 @@ module lpddr5_mc_scheduler #(
   typedef enum logic [2:0] {OP_ACT, OP_PRE, OP_ACCESS} next_t;
   typedef enum logic [1:0] {PAIR_NONE, PAIR_ACT, PAIR_ACCESS} pair_t;
   typedef struct packed {
-    logic valid;
+    logic valid, masked;
     logic [63:0] order_number, accepted_ck;
     logic [15:0] age;
     lpddr5_mc_granule_t granule;
@@ -51,8 +51,7 @@ module lpddr5_mc_scheduler #(
   logic [17:0] rows_q[32];
   logic [63:0] act_ready_q[32], pre_ready_q[32], access_ready_q[32];
   logic [63:0] rrd_ready_q[2], faw_q[2][4], column_ready_q[2][4];
-  logic [63:0] last_masked_q[32];
-  logic [31:0] has_masked_q;
+  logic [63:0] masked_ready_q[32];
   logic [63:0] refresh_ready_q[2], read_ready_q[2][4], write_ready_q;
   logic [63:0] opened_at_q[32], precharge_ready_q;
   logic [63:0] last_access_q[32];
@@ -92,6 +91,9 @@ module lpddr5_mc_scheduler #(
   logic unused_config;
   assign unused_config=^{config_i,free_index,rank_index,bank_index};
 
+  function automatic logic [63:0] later_ck(input logic [63:0] a,b);
+    return a>b ? a : b;
+  endfunction
   function automatic int bank_number(input lpddr5_mc_granule_t g);
     logic unused_granule;
     unused_granule=^g;
@@ -129,18 +131,15 @@ module lpddr5_mc_scheduler #(
     return mask_value;
   endfunction
   function automatic logic command_legal(input int index_value, input next_t operation, input int lead);
-    int b,bg;
+    int b;
+    logic [1:0] bg;
     logic r;
     logic [2:0] pair_number;
     logic unused_index;
-    logic mask_write;
     logic [63:0] at_ck;
     unused_index=^index_value;
-    b=bank_number(entries_q[index_value].granule); r=1'(b/16); bg=(b%16)/4;
+    b=bank_number(entries_q[index_value].granule); r=1'(b/16); bg=b[3:2];
     pair_number=3'(b%8); at_ck=ck_q+64'(lead);
-    mask_write=entries_q[index_value].granule.is_write
-      && (entries_q[index_value].granule.is_64_bytes ? entries_q[index_value].granule.byte_enable!='1
-      : entries_q[index_value].granule.byte_enable[31:0]!='1);
     case (operation)
       OP_ACT: return at_ck>=act_ready_q[b] && at_ck>=rrd_ready_q[r]
         && at_ck>=faw_q[r][0] && activate_allowed_i[r][pair_number];
@@ -148,10 +147,7 @@ module lpddr5_mc_scheduler #(
       OP_ACCESS: begin
         if (at_ck<access_ready_q[b] || at_ck<column_ready_q[r][bg]
             || (entries_q[index_value].granule.is_write ? at_ck<write_ready_q : at_ck<read_ready_q[r][bg])) return 0;
-        for (int other=0; other<32; other++) begin
-          if (mask_write && has_masked_q[other]
-              && at_ck-last_masked_q[other]<64'(other==b ? 16 : config_i.profile.ratio==2 || (other%16)/4==bg ? 4 : 2)) return 0;
-        end
+        if (entries_q[index_value].masked && at_ck<masked_ready_q[b]) return 0;
         return (dq_mask(entries_q[index_value].granule,lead) & dq_calendar_q)==0;
       end
       default: return 0;
@@ -288,6 +284,7 @@ module lpddr5_mc_scheduler #(
       && request_i.channel_index==1'(CHANNEL_INDEX) && int'(request_i.rank_index)<int'(config_i.profile.ranks)
       && request_i.row[17:15]==0 && request_i.column[11:6]==0
       && (!request_i.is_64_bytes || request_i.column[0]==0)
+      && (!request_split_i || (request_i.is_write && !request_i.is_64_bytes))
       && !(request_i.is_write && request_i.is_64_bytes && request_i.byte_enable!='1);
     ca_o='0; launch_valid_o=0; sync_o=0; sync_rank_o=0; sync_write_o=0;
     do_act1=0; do_act2=0; do_pre=0; do_access=0; do_sync=0; do_refresh=0; do_maint_pre=0; do_expiry_pre=0; maint_pre_all=close_i || maintenance_all_i; stop_requested_o=close_i || maintenance_valid_i;
@@ -297,7 +294,8 @@ module lpddr5_mc_scheduler #(
       issue_index=pair_index_q;
       if (pair_q==PAIR_ACT) begin do_act2=1; ca_o.address=ca_activate(pair_granule_q.row,{pair_granule_q.bank_group,pair_granule_q.bank},1); end
       else begin do_access=1; launch_valid_o=1;
-        masked=pair_granule_q.is_write && (pair_granule_q.is_64_bytes ? pair_granule_q.byte_enable!='1 : pair_granule_q.byte_enable[31:0]!='1);
+        // The paired entry stays reserved until this access issues.
+        masked=entries_q[issue_index].masked;
         ca_o.address=ca_access(pair_granule_q.is_write,pair_granule_q.is_64_bytes,masked,
           {pair_granule_q.bank_group,pair_granule_q.bank},pair_granule_q.column[5:0],config_i.page_policy==1);
       end
@@ -321,7 +319,8 @@ module lpddr5_mc_scheduler #(
           ca_o.cs=2'b1<<maintenance_rank_i;
         end
       end else begin
-        legal=1;
+        // A closed pair cannot bypass another bank's same-rank ACT-2.
+        legal=maintenance_all_i || ck_q>=rrd_ready_q[maintenance_rank_i];
         for (int b=0; b<16; b++)
           if ((maintenance_all_i || b%8==int'(maintenance_pair_i)) && ck_q<act_ready_q[int'(maintenance_rank_i)*16+b]) legal=0;
         if (legal && ck_q>=refresh_ready_q[maintenance_rank_i] && wck_disabled_i && !close_i) begin
@@ -366,8 +365,7 @@ module lpddr5_mc_scheduler #(
           ca_o.address=ca_cas(launch_o.is_write ? 3'd1 : 3'd2);
         end else if (launch_ready_i && wck_reusable_i && wck_rank_i==launch_o.rank_index && wck_write_i==launch_o.is_write) begin
           do_access=1; launch_valid_o=1;
-          masked=launch_o.is_write && (launch_o.is_64_bytes ? launch_o.byte_enable!='1 : launch_o.byte_enable[31:0]!='1);
-          // Masked BL32 is expanded by an owning adapter before this queue.
+          masked=entries_q[issue_index].masked;
           ca_o.address=ca_access(launch_o.is_write,launch_o.is_64_bytes,masked,
             {launch_o.bank_group,launch_o.bank},launch_o.column[5:0],config_i.page_policy==1);
         end else begin
@@ -388,11 +386,11 @@ module lpddr5_mc_scheduler #(
       ck_q<=0; order_q<=0; tick_q<=0; cap_epoch_q<=0; read_bytes_q<=0; write_bytes_q<=0;
       phase_q<=0; open_q<=0; dq_calendar_q<=0; precharge_ready_q<=0; write_ready_q<=0; direction_q<=0; batch_q<=0;hit_run_q<=0;
       pick_q<=0; pick_index_q<=0; pick_tag_q<=0; pick_generation_q<=0; pick_operation_q<=OP_ACT;
-      pair_q<=PAIR_NONE; pair_index_q<=0; pair_granule_q<='0; has_masked_q<=0;
+      pair_q<=PAIR_NONE; pair_index_q<=0; pair_granule_q<='0;
       miss_lock_q<=0;miss_index_q<=0;miss_tag_q<=0;miss_generation_q<=0;
       fault_o<=0; max_wait_o<=0; accepted_o<=0; issued_o<=0; replayed_o<=0; event_o<='0;
       for (int i=0; i<TOTAL; i++) entries_q[i]<='0;
-      for (int b=0; b<32; b++) begin rows_q[b]<=0; act_ready_q[b]<=0; pre_ready_q[b]<=0; access_ready_q[b]<=0; last_masked_q[b]<=0; opened_at_q[b]<=0;last_access_q[b]<=0; end
+      for (int b=0; b<32; b++) begin rows_q[b]<=0; act_ready_q[b]<=0; pre_ready_q[b]<=0; access_ready_q[b]<=0; masked_ready_q[b]<=0; opened_at_q[b]<=0;last_access_q[b]<=0; end
       for (int r=0; r<2; r++) begin
         rrd_ready_q[r]<=0; refresh_ready_q[r]<=0;
         for (int j=0; j<4; j++) begin faw_q[r][j]<=0; column_ready_q[r][j]<=0; read_ready_q[r][j]<=0; end
@@ -400,10 +398,10 @@ module lpddr5_mc_scheduler #(
     end else if (abort_i) begin
       ck_q<=0; order_q<=0; tick_q<=0; cap_epoch_q<=0; read_bytes_q<=0; write_bytes_q<=0;
       phase_q<=0; open_q<=0; dq_calendar_q<=0; precharge_ready_q<=0; write_ready_q<=0; direction_q<=0; batch_q<=0;hit_run_q<=0; pick_q<=0; pair_q<=PAIR_NONE;
-      fault_o<=0; has_masked_q<=0; event_o<='0;
+      fault_o<=0; event_o<='0;
       miss_lock_q<=0;miss_index_q<=0;miss_tag_q<=0;miss_generation_q<=0;
       for (int i=0; i<TOTAL; i++) entries_q[i]<='0;
-      for (int b=0; b<32; b++) begin rows_q[b]<=0; act_ready_q[b]<=0; pre_ready_q[b]<=0; access_ready_q[b]<=0; last_masked_q[b]<=0; opened_at_q[b]<=0;last_access_q[b]<=0; end
+      for (int b=0; b<32; b++) begin rows_q[b]<=0; act_ready_q[b]<=0; pre_ready_q[b]<=0; access_ready_q[b]<=0; masked_ready_q[b]<=0; opened_at_q[b]<=0;last_access_q[b]<=0; end
       for (int r=0; r<2; r++) begin
         rrd_ready_q[r]<=0; refresh_ready_q[r]<=0;
         for (int j=0; j<4; j++) begin faw_q[r][j]<=0; column_ready_q[r][j]<=0; read_ready_q[r][j]<=0; end
@@ -418,6 +416,9 @@ module lpddr5_mc_scheduler #(
         if (entries_q[i].valid && tick_q+1>=32'(config_i.age_tick_div) && entries_q[i].age!='1) entries_q[i].age<=entries_q[i].age+1;
       if (request_valid_i && request_ready_o) begin
         entries_q[free_index].valid<=1; entries_q[free_index].order_number<=order_q;
+        // Retain one classification for eligibility, CA and timing history.
+        entries_q[free_index].masked<=request_i.is_write && !request_i.is_64_bytes
+          && (request_split_i || request_i.byte_enable[31:0]!='1);
         entries_q[free_index].accepted_ck<=ck_q; entries_q[free_index].age<=0; entries_q[free_index].granule<=request_i;
         order_q<=order_q+1;
         if (accepted_o!='1) accepted_o<=accepted_o+1;
@@ -474,17 +475,35 @@ module lpddr5_mc_scheduler #(
         cap_epoch_q<=current_cap_epoch;
         read_bytes_q<=read_used+(launch_o.is_write ? 33'd0 : 33'(launch_o.is_64_bytes ? 64 : 32));
         write_bytes_q<=write_used+(launch_o.is_write ? 33'(launch_o.is_64_bytes ? 64 : 32) : 33'd0);
-        for (int bg=0; bg<4; bg++) column_ready_q[rank_index][bg]<=ck_q+64'(config_i.profile.ratio==2 ? (launch_o.is_64_bytes ? 8 : 4) : bg==group_index ? (launch_o.is_64_bytes ? 8 : 4) : 2);
+        // A shorter command in the split-burst gap can finish first.
+        // Retain all unexpired column and turnaround deadlines, including
+        // the long restriction on the original bank group.
+        for (int bg=0; bg<4; bg++) begin
+          logic same_group;
+          logic [63:0] column_gap, wtr_gap;
+          same_group=config_i.profile.ratio==2 || bg==group_index;
+          column_gap=same_group ? (launch_o.is_64_bytes ? 64'd8 : 64'd4) : 64'd2;
+          wtr_gap=same_group ? 64'(config_i.profile.dram_ck_twtr_l) : 64'(config_i.profile.dram_ck_twtr_s);
+          column_ready_q[rank_index][bg]<=later_ck(column_ready_q[rank_index][bg],ck_q+column_gap);
+          if (launch_o.is_write)
+            for(int r=0;r<2;r++) read_ready_q[r][bg]<=later_ck(read_ready_q[r][bg],final_pin_ck+wtr_gap);
+        end
         if (launch_o.is_write) begin
-          for(int r=0;r<2;r++) for(int bg=0;bg<4;bg++)
-            read_ready_q[r][bg]<=final_pin_ck+(bg==group_index ? 64'(config_i.profile.dram_ck_twtr_l) : 64'(config_i.profile.dram_ck_twtr_s));
           if (pre_ready_q[bank_index]<final_pin_ck+64'(config_i.profile.dram_ck_twr)) pre_ready_q[bank_index]<=final_pin_ck+64'(config_i.profile.dram_ck_twr);
-          if (masked) begin has_masked_q[bank_index]<=1; last_masked_q[bank_index]<=ck_q; end
+          // The pin model conservatively requires a same-bank MWR16 to
+          // wait 16 CK after WR16/MWR16 or 20 CK after WR32. Only MWR16
+          // sets the extra cross-bank fences. Never shorten a live limit.
+          for (int b=0; b<32; b++) if (masked || b==bank_index) begin
+            logic [63:0] mask_gap;
+            mask_gap=b==bank_index ? (launch_o.is_64_bytes ? 64'd20 : 64'd16)
+              : (config_i.profile.ratio==2 || (b%16)/4==group_index) ? 64'd4 : 64'd2;
+            masked_ready_q[b]<=later_ck(masked_ready_q[b],ck_q+mask_gap);
+          end
         end else begin
           // A zero CSR keeps the derived pin-safe bound. Larger software
           // minima extend turnaround from the read command's CK origin.
-          write_ready_q<=final_pin_ck+2 > ck_q+64'(config_i.read_to_write_min_ck)
-            ? final_pin_ck+2 : ck_q+64'(config_i.read_to_write_min_ck);
+          write_ready_q<=later_ck(write_ready_q,
+            later_ck(final_pin_ck+64'd2,ck_q+64'(config_i.read_to_write_min_ck)));
           if (pre_ready_q[bank_index]<final_pin_ck+64'(config_i.profile.dram_ck_trbtp)) pre_ready_q[bank_index]<=final_pin_ck+64'(config_i.profile.dram_ck_trbtp);
         end
         if (config_i.page_policy==1) begin

@@ -36,7 +36,7 @@ module lpddr5_mc_host_core_tb #(parameter int DATA_BITS=128, parameter int QUEUE
   logic [CHANNELS-1:0] feedback_valid, feedback_ready='1;
   lpddr5_mc_host_feedback_t [CHANNELS-1:0] feedback;
   logic [7:0] actual_memory[65536], expected_memory[65536];
-  logic [31:0] source_sequence[PORTS];
+  logic [63:0] source_sequence[PORTS];
   logic [15:0] generation[PORTS][DEPTH];
   int requests_seen=0, physical_completions=0, integrity_completions=0;
   int feedback_exposures=0, feedback_handshakes=0;
@@ -334,6 +334,54 @@ module lpddr5_mc_host_core_tb #(parameter int DATA_BITS=128, parameter int QUEUE
     tick();@(negedge clk);completion_valid[0]=0;
   endtask
 
+  // A blocks C on byte 0. B can issue on byte 2, but it must not take D
+  // with it past C, since C and D both write byte 1. Hold the first request
+  // until all four writes have been validated, then let the byte responder
+  // drain any legal grouping. send_w updates expected_memory in AXI order.
+  task automatic merge_blocked_predecessor;
+    lpddr5_mc_axi_address_t a;
+    logic [3:0] seen;
+    logic [63:0] second_mask;
+    int timeout, slot;
+    reset_core();
+    auto_channel=0;
+    a=make_address('h5000,1,0,1,'h51);admit(0,0,1,a);send_w(0,0,a);
+    a=make_address('h5002,1,0,1,'h52);admit(0,1,1,a);send_w(0,1,a);
+    a=make_address('h5000,1,1,1,'h53);admit(0,2,1,a);send_w(0,2,a);
+    a=make_address('h5001,1,0,1,'h54);admit(0,3,1,a);send_w(0,3,a);
+    if(!request_valid[0] || request_ready[0] || !request[0].is_write ||
+        request[0].address!=40'h5000 || request[0].byte_enable!=64'h1 || b_valid!=0)
+      $fatal(1,"expected stalled byte-0 write with all four writes buffered");
+    // Accept A, then hold its completion until B has been selected. This
+    // witnesses the overlap independently of the responder's usual latency.
+    auto_channel=1;tick();auto_channel=0;
+    if (!busy[0] || request_valid[0]) $fatal(1,"first write did not enter the responder");
+    timeout=0;
+    while(!request_valid[0])begin tick();timeout++;if(timeout>100)$fatal(1,"B blocked behind disjoint A");end
+    second_mask=request[0].byte_enable;
+    if(!request[0].is_write || !second_mask[2] || completion_valid[0])
+      $fatal(1,"expected B selection while A outstanding");
+    $display("BLOCKED_MERGE first_mask=1 second_mask=%h prior_incomplete=1",second_mask);
+    auto_channel=1;seen=0;
+    repeat(4)begin
+      timeout=0;
+      while(!b_valid[0])begin tick();timeout++;if(timeout>3000)$fatal(1,"missing B, seen %b",seen);end
+      slot=int'(b_slot[0]);
+      if(slot>=4 || seen[slot] || b[0].id!=16'('h51+slot))
+        $fatal(1,"unexpected or duplicate B slot %0d id %h seen %b",slot,b[0].id,seen);
+      seen[slot]=1;
+      receive_b(0,slot,0,2);
+    end
+    wait_settled();
+    if(actual_memory['h5001]!==expected_memory['h5001])
+      $fatal(1,"merge past blocked write at 0x5001 got %h expected %h after four OKAY responses",
+        actual_memory['h5001],expected_memory['h5001]);
+    if(second_mask!=64'h4) $fatal(1,"B merged a blocked successor");
+    a=make_address('h5000,1,$clog2(BUS_BYTES),1,'h55);
+    admit(0,0,0,a);receive_r(0,0,a,0,2);wait_settled();
+    note("merge preserves byte order across a blocked intervening write");
+  endtask
+
   // These tests deliberately return a read's old memory image before its
   // writers settle. Serial-equivalent waiting cannot pass their request-count
   // and no-early-R checks. Merges must emit one observable masked request for
@@ -486,6 +534,7 @@ module lpddr5_mc_host_core_tb #(parameter int DATA_BITS=128, parameter int QUEUE
     for(int i=0;i<65536;i++)begin actual_memory[i]=8'(i*29+7);expected_memory[i]=actual_memory[i];end
     for(int p=0;p<PORTS;p++)begin aw[p]='0;ar[p]='0;w[p]='0;response_event[p]='0;end
     if(COMPOSE_ONLY) begin compose_tests(); $finish; end
+    merge_blocked_predecessor();
     reset_core();
     a=make_address('h100,64/BUS_BYTES,$clog2(BUS_BYTES),1,3);
     admit(0,0,1,a);send_w(0,0,a);receive_b(0,0,0,4);

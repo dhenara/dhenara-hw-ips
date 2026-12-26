@@ -52,15 +52,16 @@ module master_refresh_tb;
   int pin_cs=0,pin_ca=0;
   bit pin_owner=0;
   string path;
-  assign fault_input=maint_fault;
+  logic maintenance_recovery_required;
+  assign fault_input=maint_fault || maintenance_recovery_required;
   lpddr5_mc_maintenance maintenance (
-    .clk_ck_i(clk),.rst_ni(rst_n),.destructive_reset_i(destructive_reset),.start_i(maintenance_start),
+    .clk_ck_i(clk),.rst_ni(rst_n),.cold_rst_ni(cold_rst_n),.destructive_reset_i(destructive_reset),.start_i(maintenance_start),
     .pins_idle_i(pages_closed && wck_disabled),.profile_i(profile),.per_bank_i(1'b0),.event_i(event_value),
     .temperature_valid_i(temperature_valid),.temperature_i(temperature),.self_refresh_enter_i(sr_enter),
     .self_refresh_exit_i(sr_exit),.external_refresh_i(external_refresh),.external_refresh_age_i(external_age),.rank_refresh_budget_o(rank_budget),.external_refresh_recovered_o(recovered),.self_refresh_request_i(extra_service),
     .request_valid_o(maint_valid),.request_ready_i(maint_ready),.request_rank_o(maint_rank),
     .request_rfm_o(maint_rfm),.request_all_o(maint_all),.request_pair_o(maint_pair),
-    .activate_allowed_o(activate_allowed),.urgent_o(urgent),.fault_o(maint_fault),.extra_pending_o(extra),
+    .activate_allowed_o(activate_allowed),.urgent_o(urgent),.fault_o(maint_fault),.recovery_required_o(maintenance_recovery_required),.extra_pending_o(extra),
     .refresh_budget_o(budget),.effective_per_bank_o(per_bank),.effective_profile_o(effective),
     .mr4_request_o(mr4_request),.zq_request_o(zq_request),.mr4_done_i(mr4_done),.zq_done_i(zq_done),
     .thermal_o(thermal),.diagnostic_o(diagnostic));

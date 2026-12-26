@@ -27,7 +27,7 @@ module wrapper_recovery_tb;
     logic [1:0] unused_enter,unused_exit,unused_refresh,unused_syscs,unused_refresh_request;
     lpddr5_mc_ca_t unused_ca;
     lpddr5_mc_channel_config #(.CHANNEL_INDEX(c)) configuration (
-      .clk_ck_i(clk),.rst_ni(rst_n),.destructive_reset_i(destructive[c]),.discard_prepared_i(1'b0),
+      .clk_ck_i(clk),.rst_ni(rst_n),.cold_rst_ni(rst_n),.destructive_reset_i(destructive[c]),.discard_prepared_i(1'b0),
       .boot_epoch_i(boot[c]),.drained_i(1'b1),.config_i(cfg[c]),.mailbox_i(mailbox_value[c]),
       .prepared_valid_o(prepared[c]),.prepare_error_o(unused_error),.prepared_epoch_o(unused_prepared_epoch),
       .committed_epoch_o(epoch[c]),.active_valid_o(active_valid[c]),.fault_o(unused_config_fault),

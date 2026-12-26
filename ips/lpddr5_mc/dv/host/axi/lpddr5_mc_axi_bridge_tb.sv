@@ -7,6 +7,7 @@ module lpddr5_mc_axi_bridge_tb #(
   parameter int ADDRESS_BITS=40
 );
   import lpddr5_mc_contract_pkg::*;
+  logic [1:0] posted_late_toggle;
   import lpddr5_mc_host_pkg::*;
   logic core_clk=0, core_rst_n=0, enable=0, fatal=0, rearm=0;
   logic rearm_ready, initialized, fault, settled, abort_settled, core_settled, admission_busy;
@@ -52,7 +53,7 @@ module lpddr5_mc_axi_bridge_tb #(
     .cfg_i(cfg),.cfg_valid_i(1'b1),.axi_clk_i(axi_clk),.axi_rst_ni(axi_rst_n),
     .awvalid_i(awvalid),.arvalid_i(arvalid),.wvalid_i(wvalid),.awready_o(awready),.arready_o(arready),.wready_o(wready),
     .aw_i(aw),.ar_i(ar),.w_i(wd),.bvalid_o(bvalid),.rvalid_o(rvalid),.bready_i(bready),.rready_i(rready),.b_o(b),.r_o(r),
-    .late_error_o(late_error),.core_slot_available_i(slot_available),
+    .late_error_o(late_error),.posted_late_toggle_o(posted_late_toggle),.core_slot_available_i(slot_available),
     .core_awvalid_o(cawvalid),.core_arvalid_o(carvalid),.core_wvalid_o(cwvalid),
     .core_awready_i(cawready),.core_arready_i(carready),.core_wready_i(cwready),.core_aw_o(caw),.core_ar_o(car),.core_w_o(cw),
     .core_bvalid_i(cbvalid),.core_rvalid_i(crvalid),.core_bready_o(cbready),.core_rready_o(crready),
@@ -67,8 +68,9 @@ module lpddr5_mc_axi_bridge_tb #(
     logic [8:0] wcount,rindex;
   } model_t;
   model_t [1:0][DEPTH-1:0] model_w,model_r;
-  typedef struct packed {logic port_index,write_access;logic [15:0] id;lpddr5_mc_axi_address_t payload;logic [31:0] seq;} admission_t;
-  int unsigned source_seq[2]='{default:0};
+  typedef struct packed {logic port_index,write_access;logic [15:0] id;lpddr5_mc_axi_address_t payload;logic [63:0] seq;} admission_t;
+  logic [63:0] source_seq[2]='{default:0};
+  bit check_epoch=0;
   admission_t actual_order[$];
   lpddr5_mc_axi_address_t expected_w0[$],expected_w1[$],expected_r0[$],expected_r1[$];
   int unsigned rindex0=0,rindex1=0, source_writes=0,source_reads=0,source_b=0,source_r=0;
@@ -117,11 +119,13 @@ module lpddr5_mc_axi_bridge_tb #(
           assert((p==0?expected_w0.size():expected_w1.size())>0)else $fatal(1,"unsolicited B");
           if(p==0)a=expected_w0.pop_front();else a=expected_w1.pop_front();
           unused_address=^a;
+          if(check_epoch)assert(b[p].response==0)else $fatal(1,"generation epoch write failed");
           assert(b[p].id==a.id)else $fatal(1,"B ID/order");source_b++;
         end
         if(rvalid[p]&&rready[p]) begin
           assert((p==0?expected_r0.size():expected_r1.size())>0)else $fatal(1,"unsolicited R");
           if(p==0)a=expected_r0[0];else a=expected_r1[0];
+          if(check_epoch)assert(r[p].response==0)else $fatal(1,"generation epoch read failed");
           assert(r[p].id==a.id&&r[p].last==((p==0?rindex0:rindex1)==int'(a.len)))else $fatal(1,"R count/ID/RLAST");
           if(r[p].response==0)assert(r[p].data==read_pattern(a.id,9'(p==0?rindex0:rindex1)))else $fatal(1,"R payload");
           else assert(r[p].data==0)else $fatal(1,"error R nonzero");
@@ -202,6 +206,13 @@ module lpddr5_mc_axi_bridge_tb #(
             end
             actual_order.delete(found);
           end
+          if(check_epoch) begin
+            // The only second outstanding request is the last read
+            // before the first rollover. Check the actual imported slot.
+            assert(a.slot==6'(expected.seq==65535) && a.generation==expected.seq[15:0])
+              else $fatal(1,"epoch import identity slot=%0d generation=%h sequence=%0d",
+                a.slot,a.generation,a.sequence_number);
+          end
           assert(slot_available[p][write_access?0:1][$clog2(DEPTH)'(a.slot)])else $fatal(1,"core credit not reserved");
           if(write_access)begin model_w[p][$clog2(DEPTH)'(a.slot)]<='0;model_w[p][$clog2(DEPTH)'(a.slot)].valid<=1;model_w[p][$clog2(DEPTH)'(a.slot)].address<=a;end
           else begin model_r[p][$clog2(DEPTH)'(a.slot)]<='0;model_r[p][$clog2(DEPTH)'(a.slot)].valid<=1;model_r[p][$clog2(DEPTH)'(a.slot)].address<=a;end
@@ -237,11 +248,24 @@ module lpddr5_mc_axi_bridge_tb #(
           end
         end
         if(eventvalid[p]&&eventready[p])begin
+          logic [$clog2(DEPTH)-1:0] event_slot;
+          event_slot=$clog2(DEPTH)'(event_data[p].slot);
+          assert(int'(event_data[p].slot)<DEPTH)
+            else $fatal(1,"feedback slot outside ledger port=%0d slot=%0d",p,event_data[p].slot);
+          if(event_data[p].write_response)begin
+            assert(model_w[p][event_slot].valid && !model_w[p][event_slot].acknowledged
+                && model_w[p][event_slot].address.generation==event_data[p].generation)
+              else $fatal(1,"stale B feedback port=%0d slot=%0d generation=%h",p,event_slot,event_data[p].generation);
+          end else begin
+            assert(model_r[p][event_slot].valid && !model_r[p][event_slot].acknowledged
+                && model_r[p][event_slot].address.generation==event_data[p].generation)
+              else $fatal(1,"stale R feedback port=%0d slot=%0d generation=%h",p,event_slot,event_data[p].generation);
+          end
           if(event_data[p].exposed)model_exposures++;
           if(event_data[p].handshaken)begin
             model_handshakes++;
-            if(event_data[p].write_response)model_w[p][$clog2(DEPTH)'(event_data[p].slot)].acknowledged<=1;
-            else model_r[p][$clog2(DEPTH)'(event_data[p].slot)].acknowledged<=1;
+            if(event_data[p].write_response)model_w[p][event_slot].acknowledged<=1;
+            else model_r[p][event_slot].acknowledged<=1;
           end
         end
         if(retirevalid[p]&&retireready[p]&&!(manual_retirement&&p==0))begin
@@ -346,6 +370,91 @@ module lpddr5_mc_axi_bridge_tb #(
     assert(expected_w0.size()==0&&expected_w1.size()==0&&expected_r0.size()==0&&expected_r1.size()==0)
       else $fatal(1,"ledger settled before actual host responses");
   endtask
+  function automatic bit run_epoch_stress();
+    return DATA_BITS==128 && DEPTH==16 && ID_BITS==8 && ADDRESS_BITS==40
+      && $test$plusargs("epoch_stress");
+  endfunction
+  // Drive real first-slot reuse through two complete generation spaces.
+  // The last two reads overlap. Retire the first while the second
+  // stalls at AXI, then stall its final handshake in the feedback FIFO.
+  // The final write stalls before W and then at B. Hold a legal next
+  // address continuously across each boundary to prove the drain fence.
+  task automatic generation_epochs;
+    check_epoch=1;
+    for(int i=0;i<65534;i++)begin
+      send_ar(0,i,0,1);
+      while(dut.ports[0].endpoint.read_count!=0 && !fault)@(negedge axi_clk0);
+      assert(!fault)else $fatal(1,"read identity exhausted after %0d reads",source_reads);
+    end
+    rready[0]=0;
+    send_ar(0,65534,0,1);
+    send_ar(0,65535,0,1);
+    assert(source_reads==65536 && source_r==65534 && expected_r0.size()==2)
+      else $fatal(1,"missed two outstanding reads at rollover");
+    aw[0]=address(0,0,1);awvalid[0]=1;
+    do begin
+      @(posedge axi_clk0);
+      assert(!awready[0] && !fault)else $fatal(1,"epoch crossed outstanding reads");
+    end while(!rvalid[0]);
+    @(negedge axi_clk0);rready[0]=1;
+    @(posedge axi_clk0);
+    assert(rvalid[0] && !awready[0] && !fault)else $fatal(1,"epoch crossed first R handshake");
+    @(negedge axi_clk0);rready[0]=0;
+    // Require the first retirement to reach the source and free slot zero.
+    // Slot one, still live, must keep the new generation fenced on its own.
+    while(dut.ports[0].endpoint.read_count!=1 || !rvalid[0] || model_exposures!=65536)begin
+      @(posedge axi_clk0);
+      assert(!awready[0] && !fault)else $fatal(1,"epoch crossed partial retirement");
+      @(negedge axi_clk0);
+    end
+    assert(source_r==65535 && !dut.ports[0].endpoint.reads[0].valid
+        && dut.ports[0].endpoint.reads[1].valid && r[0].id==16'hff)
+      else $fatal(1,"missed second-slot isolation at rollover");
+    eventready[0]=0;
+    repeat(8)begin @(posedge axi_clk0);
+      assert(rvalid[0] && !awready[0] && !fault)else $fatal(1,"epoch crossed stalled R");
+    end
+    @(negedge axi_clk0);rready[0]=1;
+    repeat(16)begin @(posedge axi_clk0);
+      assert(!awready[0] && !fault)else $fatal(1,"epoch crossed unretired read");
+    end
+    @(negedge axi_clk0);
+    assert(source_r==65536 && eventvalid[0] && event_data[0].handshaken
+        && !event_data[0].write_response && event_data[0].slot==1 && event_data[0].generation==16'hffff)
+      else $fatal(1,"missed stalled last-generation read feedback");
+    $display("AXI_EPOCH_MULTISLOT_PASS outstanding=2 remaining_slot=1 generation=ffff");
+    eventready[0]=1;
+    do @(posedge axi_clk0);while(!awready[0]);
+    @(negedge axi_clk0);awvalid[0]=0;
+    send_w(0,1);
+    while(dut.ports[0].endpoint.write_count!=0)@(negedge axi_clk0);
+    for(int i=1;i<65535;i++)begin
+      send_aw(0,i,0,1);send_w(0,1);
+      while(dut.ports[0].endpoint.write_count!=0 && !fault)@(negedge axi_clk0);
+      assert(!fault)else $fatal(1,"write identity exhausted after %0d writes",source_writes);
+    end
+    bready[0]=0;send_aw(0,65535,0,1);
+    ar[0]=address(0,0,1);arvalid[0]=1;
+    repeat(8)begin @(posedge axi_clk0);
+      assert(!arready[0] && !fault)else $fatal(1,"epoch crossed AW awaiting W");
+    end
+    send_w(0,1);
+    while(!bvalid[0])@(negedge axi_clk0);
+    repeat(8)begin @(posedge axi_clk0);
+      assert(bvalid[0] && !arready[0] && !fault)else $fatal(1,"epoch crossed stalled B");
+    end
+    @(negedge axi_clk0);bready[0]=1;
+    do @(posedge axi_clk0);while(!arready[0]);
+    @(negedge axi_clk0);arvalid[0]=0;
+    while(dut.ports[0].endpoint.read_count!=0)@(negedge axi_clk0);
+    wait_drained();
+    assert(!fault && initialized && source_reads==65537 && source_writes==65536
+      && source_r==source_reads && source_b==source_writes && imports==131073
+      && model_exposures==imports && model_handshakes==imports && source_seq[0]==131073 && accepted_addresses==131073)
+      else $fatal(1,"generation epoch settlement");
+    check_epoch=0;
+    $display("AXI_GENERATION_EPOCH_PASS slots=2 read=%0d write=%0d imports=%0d",source_reads,source_writes,imports);
+  endtask
   initial begin
     realtime start_time,end_time,benchmark_start;
     int baseline,first_count,last_count;
@@ -359,6 +468,8 @@ module lpddr5_mc_axi_bridge_tb #(
     while(!rearm_ready)@(negedge core_clk);
     rearm=1;@(negedge core_clk);rearm=0;
     while(!initialized)@(negedge core_clk);enable=1;stage=1;
+    if(run_epoch_stress())
+      generation_epochs();
     fork
       begin send_aw(0,1,0,4);repeat(10)@(negedge axi_clk[0]);send_w(0,4);end
       begin send_ar(0,2,128,4);end
@@ -520,17 +631,36 @@ module lpddr5_mc_axi_bridge_tb #(
     assert(!rvalid[0]&&dut.ports[0].endpoint.fault_q&&int'(source_r)==baseline+1)
       else $fatal(1,"same-edge duplicate final R escaped identity fence");
     while(!fault)@(negedge core_clk);
-    recover(1);
+    cfg.posted=1;recover(1);
+
+    // Abort in the single cycle between successful local retirement and
+    // clearing the slot. The consumed OKAY no longer represents a loss.
+    send_aw(0,1499,7168,4);send_w(0,4);
+    do @(posedge axi_clk0);while(!(dut.ports[0].endpoint.retire_local_valid
+        &&dut.ports[0].endpoint.retire_local_ready));
+    @(negedge axi_clk0);
+    assert(dut.ports[0].endpoint.config_q.posted && dut.ports[0].endpoint.writes[0].valid
+        &&dut.ports[0].endpoint.writes[0].retired && dut.ports[0].endpoint.writes[0].acknowledged
+        &&dut.ports[0].endpoint.writes[0].exposed && dut.ports[0].endpoint.writes[0].error==0)
+      else $fatal(1,"missed posted retirement boundary");
+    fatal=1;
+    @(posedge axi_clk0);
+    assert(|dut.ports[0].endpoint.local_faults)else $fatal(1,"abort missed slot cleanup edge");
+    @(negedge axi_clk0);
+    assert(late_error==0 && posted_late_toggle==0)
+      else $fatal(1,"retired posted OKAY incorrectly reported as lost");
+    $display("AXI_POSTED_RETIREMENT_ABORT_PASS");
+    cfg.posted=0;recover(1);
 
     // B was consumed, but its actual exposure/handshake feedback cannot leave
     // the event transport yet. The surviving exposed ledger owns late error.
-    assert(late_error==0)else $fatal(1,"unexpected late error before fault");
+    assert(late_error==0 && posted_late_toggle==0)else $fatal(1,"unexpected late error before fault");
     eventready[0]=0;baseline=int'(source_b);
     send_aw(0,1500,7168,4);send_w(0,4);
     while(int'(source_b)==baseline)@(negedge axi_clk0);
     assert(!bvalid[0])else $fatal(1,"late-error test did not consume B");
     fatal=1;repeat(20)@(negedge axi_clk0);
-    assert(late_error[0])else $fatal(1,"consumed B lost late error while feedback crossed");
+    assert(late_error[0] && posted_late_toggle==0)else $fatal(1,"consumed B lost late error while feedback crossed");
     while(!settled)@(negedge core_clk);
     eventready=3;recover(1);
 
@@ -560,7 +690,12 @@ module lpddr5_mc_axi_bridge_tb #(
     // A peer AXI reset aborts the transport while preserving this port ledger.
     automatic_responses=0;send_ar(0,1200,5120,4);
     aborted_imports+=int'(actual_order.size());actual_order.delete();
-    axi_rst_n[1]=0;repeat(8)@(negedge axi_clk[0]);axi_rst_n[1]=1;
+    // Assert and release entirely between core edges. Both the immediate
+    // link fence and the synchronized CK fault indication must survive.
+    @(negedge core_clk);#0.125;axi_rst_n[1]=0;#0.250;axi_rst_n[1]=1;
+    assert(!initialized)else $fatal(1,"peer reset did not fence link");
+    repeat(2)@(posedge core_clk);
+    @(negedge core_clk);assert(fault)else $fatal(1,"peer reset escaped CK observation");
     while(!settled)@(negedge axi_clk[0]);
     automatic_responses=1;recover(1);stage=6;
     send_ar(0,1300,6144,4);wait_drained();
@@ -571,6 +706,10 @@ module lpddr5_mc_axi_bridge_tb #(
     $display("AXI_STATS first_accept=%0.3f last_accept=%0.3f accepted_current_epoch=%0d grant_CK=%0d late=%b",first_accept,last_accept,accepted_addresses,grant_cycles,late_error);
     $finish;
   end
-  initial begin #200000;$fatal(1,"AXI timeout stage=%0d initialized=%b fault=%b settled=%b core_settled=%b state=%0d busy=%b recovery=%b/%b/%b/%b fresh=%b local=%b remote=%b request=%b/%b inflight=%b cfg=%b topaw=%b topar=%b srccount=%0d/%0d",stage,initialized,fault,settled,core_settled,dut.state_q,admission_busy,dut.ports[0].endpoint.recovery_request_q,dut.ports[0].endpoint.recovery_sync_q,dut.ports[0].endpoint.recovery_seen_q,dut.ports[0].endpoint.recovery_ack_q,dut.ports[0].endpoint.fresh_epoch,dut.ports[0].endpoint.local_faults,dut.ports[0].endpoint.remote_faults,rearm_ready,rearm,dut.ports[0].endpoint.recovery_inflight_q,configuration_valid(cfg,2,1,ADDRESS_BITS),awvalid,arvalid,source_writes,source_reads);end
+  initial begin
+    if(run_epoch_stress())begin
+      repeat(100) #200000;
+    end else #200000;
+    $fatal(1,"AXI timeout stage=%0d initialized=%b fault=%b settled=%b core_settled=%b state=%0d busy=%b recovery=%b/%b/%b/%b fresh=%b local=%b remote=%b request=%b/%b inflight=%b cfg=%b topaw=%b topar=%b srccount=%0d/%0d",stage,initialized,fault,settled,core_settled,dut.state_q,admission_busy,dut.ports[0].endpoint.recovery_request_q,dut.ports[0].endpoint.recovery_sync_q,dut.ports[0].endpoint.recovery_seen_q,dut.ports[0].endpoint.recovery_ack_q,dut.ports[0].endpoint.fresh_epoch,dut.ports[0].endpoint.local_faults,dut.ports[0].endpoint.remote_faults,rearm_ready,rearm,dut.ports[0].endpoint.recovery_inflight_q,configuration_valid(cfg,2,1,ADDRESS_BITS),awvalid,arvalid,source_writes,source_reads);end
 endmodule
 /* verilator lint_on BLKSEQ */

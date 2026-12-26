@@ -23,6 +23,7 @@ module lpddr5_mc_apb #(
   input logic host_settled_i,
   input logic [1:0] active_fsp_i,
   input logic link_fault_i,
+  input logic [PORTS-1:0] posted_late_toggle_i,
   // Assert only after the channel owner has confirmed destructive recovery.
   input logic recovery_confirmed_i,
   input logic global_status_valid_i,
@@ -66,7 +67,6 @@ module lpddr5_mc_apb #(
   logic [CHANNELS-1:0] sent_q, sent_d, acked_q, acked_d;
   logic [CHANNELS-1:0] late_prepare_q, late_prepare_d;
   logic [CHANNELS-1:0] declined_q, declined_d;
-  logic prior_valid_q, prior_valid_d;
   logic [CHANNELS-1:0] first_error_q, first_error_d;
   logic [CHANNELS-1:0][12:0] first_events_q, first_events_d;
   logic [31:0] sequence_q, sequence_d, epoch_q, epoch_d, boot_q, boot_d;
@@ -74,6 +74,23 @@ module lpddr5_mc_apb #(
   logic [31:0] hardware_state_q, hardware_state_d;
   logic valid_q, valid_d, fault_q, fault_d, access_q, access_d;
   logic diagnostic_active_q;
+
+  // Independent single-bit events from each AXI clock. Retain both capture
+  // and consumption across operational reset so a W1C cannot replay an old
+  // event. An endpoint needs a fresh APB recovery before it can toggle again.
+  (* ASYNC_REG = "TRUE" *) logic [PORTS-1:0] late_meta_q, late_sync_q;
+  logic [PORTS-1:0] late_seen_q;
+  always_ff @(posedge pclk or negedge cold_preset_n) begin
+    if (!cold_preset_n) begin
+      late_meta_q <= 0;
+      late_sync_q <= 0;
+      late_seen_q <= 0;
+    end else begin
+      late_meta_q <= posted_late_toggle_i;
+      late_sync_q <= late_meta_q;
+      if (diagnostic_active_q) late_seen_q <= late_sync_q;
+    end
+  end
 
   function automatic lpddr5_mc_register_image_t reset_image();
     lpddr5_mc_register_image_t result;
@@ -155,7 +172,9 @@ module lpddr5_mc_apb #(
 
   assign active_image_o = active_q;
   assign configuration_epoch_o = epoch_q;
-  assign configuration_valid_o = valid_q;
+  // APB reports the last committed profile throughout replacement. Keep
+  // the consumer fence closed until publication has a terminal result.
+  assign configuration_valid_o = valid_q && state_q == IDLE;
   assign fault_o = fault_q;
   assign publication_busy_o = state_q != IDLE;
   assign config_image_o = frozen_q;
@@ -196,7 +215,6 @@ module lpddr5_mc_apb #(
     acked_d = acked_q;
     late_prepare_d = late_prepare_q;
     declined_d = declined_q;
-    prior_valid_d = prior_valid_q;
     first_error_d = first_error_q;
     first_events_d = first_events_q;
     sequence_d = sequence_q;
@@ -221,6 +239,7 @@ module lpddr5_mc_apb #(
     command_payload = 0;
     clear_events = 0;
     set_events = 0;
+    set_events[7] = |(late_sync_q ^ late_seen_q);
     current_boot = staging_q[0][INDEX_BOOT_EPOCH];
     ack_seen = acked_q;
     prepare_seen = acked_q;
@@ -263,8 +282,10 @@ module lpddr5_mc_apb #(
             (!staging_q[0][INDEX_TRAIN_REQUEST][0] ||
              staging_q[0][INDEX_TRAIN_TOKEN] != current_boot)) bad_access = 1'b1;
         if (publication_request) begin
+          // In IDLE any acknowledgement is unsolicited. Reject a coincident
+          // GO before staging or allocation can start a faulted publication.
           if (!host_settled_i || (enabled_i && !quiesced_i) || sequence_q == 32'hffffffff ||
-              fault_q || link_fault_i) bad_access = 1'b1;
+              fault_q || link_fault_i || (|config_ack_valid_i)) bad_access = 1'b1;
           for (int c = 0; c < CHANNELS; c++)
             if (!image_valid(candidate_image[c])) snapshot_ok = 1'b0;
           if (!snapshot_ok) bad_access = 1'b1;
@@ -303,9 +324,7 @@ module lpddr5_mc_apb #(
         frozen_d = candidate_image;
         boot_d = current_boot;
         sequence_d = sequence_q + 1;
-        prior_valid_d = valid_q;
         declined_d = 0;
-        valid_d = 1'b0;
         state_d = HASH_IMAGE;
         hash_index_d = 0;
         crc_d = '1;
@@ -374,11 +393,12 @@ module lpddr5_mc_apb #(
           if (!first_error_d[c]) begin
             for (int r = INDEX_ERROR_ADDR_LO; r <= INDEX_ERROR_INFO; r++)
               staging_d[c][r] = status_i[c].image[r] & REG_RO[r];
-            // Canonical ERROR_INFO reserves bits 31:18 despite its generated
-            // storage field spanning a full word.
+            // Only the low 18 bits carry diagnostic metadata.
             staging_d[c][INDEX_ERROR_INFO][31:18] = 0;
             first_error_d[c] = 1'b1;
-            first_events_d[c] = status_i[c].events & 13'h06e0;
+            // ECC, late, DFI, retention and configuration faults can
+            // carry detail. A configuration-only fault must rearm on W1C.
+            first_events_d[c] = status_i[c].events & 13'h16e0;
           end else set_events[11] = 1'b1;
         end
       end
@@ -437,14 +457,17 @@ module lpddr5_mc_apb #(
           end
         end
         acked_d = ack_seen;
-        if (&ack_seen) begin
+        // A coincident boot change, transport fault or deadline cannot
+        // install the image or raise a successful commit event.
+        if (&ack_seen && !bad_ack && current_boot == boot_q &&
+            !link_fault_i && timer_q < PUBLICATION_TIMEOUT - 1) begin
           if (state_q == PREPARE) begin
             if (|declined_d) begin
               // Only a unanimous decline attests that every destination kept
               // the old operating point and discarded its prepared image.
               // A mixed outcome may have changed physical state: never resume
               // it as though rollback had been established.
-              if ((&declined_d) && prior_valid_q && !fault_q) begin
+              if ((&declined_d) && valid_q && !fault_q) begin
                 valid_d = 1'b1;
                 state_d = IDLE;
               end else bad_ack = 1'b1;
@@ -509,6 +532,13 @@ module lpddr5_mc_apb #(
     end
   end
 
+  // A common reset can leave AXI ledgers and retired profiles alive. Only
+  // cold reset restarts allocation. PREADY fences new allocations in reset.
+  always_ff @(posedge pclk or negedge cold_preset_n) begin
+    if (!cold_preset_n) sequence_q <= 0;
+    else sequence_q <= sequence_d;
+  end
+
   always_ff @(posedge pclk or negedge preset_n) begin
     if (!preset_n) begin
       diagnostic_active_q <= 0;
@@ -528,8 +558,6 @@ module lpddr5_mc_apb #(
       acked_q <= '0;
       late_prepare_q <= '0;
       declined_q <= '0;
-      prior_valid_q <= 0;
-      sequence_q <= 0;
       epoch_q <= 0;
       boot_q <= 0;
       hardware_state_q <= 0;
@@ -554,8 +582,6 @@ module lpddr5_mc_apb #(
       acked_q <= acked_d;
       late_prepare_q <= late_prepare_d;
       declined_q <= declined_d;
-      prior_valid_q <= prior_valid_d;
-      sequence_q <= sequence_d;
       epoch_q <= epoch_d;
       boot_q <= boot_d;
       hardware_state_q <= hardware_state_d;

@@ -4,7 +4,7 @@ module notification_tb;
   import lpddr5_mc_apb_metadata_pkg::*;
   import lpddr5_mc_apb_pkg::*;
   logic pclk=0,cclk=0,preset_n=0,crst_n=0,cold_preset_n=0,cold_crst_n=0;
-  logic run_pclk=1;
+  logic run_pclk=1,posted_late_toggle=0;
   always #5 if(run_pclk) pclk<=~pclk;
   always #3.5 cclk<=~cclk;
   logic psel=0,penable=0,pready;
@@ -37,10 +37,14 @@ module notification_tb;
   logic unused_debug,unused_config_ready,unused_config_valid,unused_ack_ready,unused_ack_valid;
   lpddr5_mc_configuration_payload_t unused_config,zero_config;
   lpddr5_mc_publication_ack_t unused_ack;
-  assign unused_debug=^{ack_ready,unused_config_ready,unused_config_valid,unused_ack_ready,unused_ack_valid,unused_config,unused_ack,first_error,first_valid,first_version,publication_valid,config_payload,config_image,active_image,
+  assign unused_debug=^{posted_late_toggle,ack_ready,unused_config_ready,unused_config_valid,unused_ack_ready,unused_ack_valid,unused_config,unused_ack,first_error,first_valid,first_version,publication_valid,config_payload,config_image,active_image,
     config_boot,global_ready,cmd_valid,cmd,protection,cfg_valid,fault,busy,cfg_epoch};
   lpddr5_mc_apb #(.CHANNELS(1),.PORTS(1)) apb (
-    .pclk,.preset_n,.cold_preset_n(cold_preset_n),.psel_i(psel),.penable_i(penable),.request_i(request),.pready_o(pready),.response_o(response),
+    // The retained historical replay predates these two APB inputs.
+`ifndef LPDDR5_MC_LEGACY_APB
+    .cold_preset_n(cold_preset_n),.posted_late_toggle_i(posted_late_toggle),
+`endif
+    .pclk,.preset_n,.psel_i(psel),.penable_i(penable),.request_i(request),.pready_o(pready),.response_o(response),
     .enabled_i(1'b0),.quiesced_i(1'b1),.host_settled_i(1'b1),.active_fsp_i(2'd0),.link_fault_i(1'b0),.recovery_confirmed_i(1'b0),
     .global_status_valid_i(1'b1),.global_status_i(global_status),.global_status_ready_o(global_ready),
     .status_valid_i(status_valid),.status_i(status_value),.status_ready_o(status_ready),
@@ -78,7 +82,7 @@ module notification_tb;
   endtask
   task automatic inject(input logic [31:0] address,input logic [12:0] events,input logic [31:0] boot_epoch=7);
     @(negedge cclk);occurrence[0]='0;occurrence[0].boot_epoch=boot_epoch;occurrence[0].config_epoch=23;
-    occurrence[0].events=events;occurrence[0].error_valid=events[5] || events[6];
+    occurrence[0].events=events;occurrence[0].error_valid=events[5] || events[6] || events[12];
     occurrence[0].error.address={8'hfa,address};occurrence[0].error.axi_id=16'hbeef;
     occurrence[0].error.rank_index=1;occurrence[0].error.operation=LPDDR5_MC_WRITE;
     occurrence[0].error.tag=64'hfedcba9876543210;occurrence[0].error.correlated=1;occurrence[0].error.syndrome=9'h123;
@@ -178,6 +182,39 @@ module notification_tb;
     access(0,18'h10000+18'(REG_OFFSET[INDEX_PERF_PAYLOAD_RD_0]),0);
     check(data==32'h89abcdef,"raw reset lost explicit performance capture");
     repeat(30) @(negedge pclk);check(delivered==6,"raw reset duplicated occurrence");
+    // A configuration-only error owns its clear bit even when no ECC or
+    // DFI event accompanies it. Unrelated clears must preserve the detail.
+    access(1,18'h18,32'h1fff);
+    inject(32'h14561234,13'h1000,8);wait(delivered==7);
+    access(0,18'h10240,0);check(data==32'h14561234,"configuration error missing");
+    access(1,18'h18,32'h20);
+    inject(32'h55555555,13'h20,8);wait(delivered==8);
+    access(0,18'h10240,0);check(data==32'h14561234,"unrelated W1C lost configuration detail");
+    access(0,18'h18,0);check(data[12] && data[11],"configuration error overflow");
+    access(1,18'h18,32'h1800);
+    inject(32'h76543210,13'h20,8);wait(delivered==9);
+    access(0,18'h10240,0);check(data==32'h76543210,"configuration W1C did not rearm capture");
+    access(0,18'h18,0);check(!data[12] && !data[11] && data[5],"new CE after rearm");
+    access(0,18'h10258,0);check(data==5,"CE count across configuration rearm");
+    $display("CONFIGURATION_ERROR_REARM_PASS");
+
+    // The posted-loss source changes once per failed epoch. A stopped or
+    // reset destination must observe the event just once after resuming.
+    access(1,18'h1c,0);access(1,18'h18,32'h1fff);
+    run_pclk=0;@(negedge cclk);posted_late_toggle=1;preset_n=0;
+    repeat(5) @(negedge cclk);run_pclk=1;repeat(6) @(negedge pclk);
+    preset_n=1;repeat(6) @(negedge pclk);
+    access(0,18'h18,0);check(data[7] && !irq,"masked late error during operational reset");
+    access(1,18'h1c,32'h80);check(irq,"late error unmask");
+    access(1,18'h18,32'h80);check(!irq,"late error W1C");
+    preset_n=0;repeat(4) @(negedge pclk);preset_n=1;repeat(6) @(negedge pclk);
+    access(0,18'h18,0);check(!data[7],"cleared late error replayed after reset");
+    access(1,18'h1c,32'h80);
+    @(negedge cclk);posted_late_toggle=0;repeat(5) @(negedge pclk);
+    access(0,18'h18,0);check(data[7] && irq,"second late error missing");
+    access(1,18'h18,32'h80);repeat(8) @(negedge pclk);
+    access(0,18'h18,0);check(!data[7] && !irq,"late error replayed under stable input");
+    $display("POSTED_LATE_IRQ_PASS");
     $display("NOTIFICATION_INTEGRATION_PASS checks=%0d delivered=%0d clocks=10ns/7ns",checks,delivered);$finish;
   end
   initial begin #100000;$fatal(1,"notification integration deadline");end

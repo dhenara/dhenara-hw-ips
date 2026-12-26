@@ -114,7 +114,7 @@ class TimingCorrections(unittest.TestCase):
         for offset in (-1, 0):
             m = DramModel(p)
             activate(m)
-            at = d["tras_min"] + offset
+            at = 1 + d["tras_min"] + offset  # ACT-2 is at CK 1.
             if offset < 0:
                 with self.assertRaises(Violation):
                     m.command(at, 1, commands.maintenance("PRE", 0, False))
@@ -126,7 +126,7 @@ class TimingCorrections(unittest.TestCase):
                 m.finish()
         m = DramModel(p)
         activate(m)
-        b = m.command(d["trcd"], 1, commands.access(False, 16, 0, 0))
+        b = m.command(1 + d["trcd"], 1, commands.access(False, 16, 0, 0))
         fill(m, b)
         m.finish()
 
@@ -182,6 +182,28 @@ class TimingCorrections(unittest.TestCase):
                     b = m.command(20 + gap, 1, commands.access(True, 16, bank, 0, masked=masked))
                     fill(m, b)
                     m.finish()
+
+    def test_masked_spacing_survives_an_intervening_bank(self):
+        # Isolate the MWR16 predecessor rule at each ratio. A peer command
+        # may discharge its own short gap before the older bank is reusable.
+        for ratio, peer_gap in ((4, 2), (2, 4)):
+            p = next(p for p in PROFILES if p["ratio"] == ratio and not p["write_link"] and not p["write_dbi"])
+            for peer, gap in ((1, 4), (4, peer_gap)):
+                with self.subTest(ratio=ratio, peer=peer):
+                    model = DramModel(p)
+                    activate(model)
+                    activate(model, 4, peer)
+                    first = commands.access(True, 16, 0, 0, masked=True)
+                    other = commands.access(True, 16, peer, 0, masked=True)
+                    last = commands.access(True, 16, 0, 1, masked=True)
+                    fill(model, model.command(20, 1, first))
+                    with self.assertRaisesRegex(Violation, "column/physical mask spacing"):
+                        copy.deepcopy(model).command(20 + gap - 1, 1, other)
+                    fill(model, model.command(20 + gap, 1, other))
+                    with self.assertRaisesRegex(Violation, "column/physical mask spacing"):
+                        copy.deepcopy(model).command(35, 1, last)
+                    fill(model, model.command(36, 1, last))
+                    model.finish()
 
     def test_pdx_blocks_mr_and_mrr_needs_extra_recovery(self):
         p = PROFILES[0]

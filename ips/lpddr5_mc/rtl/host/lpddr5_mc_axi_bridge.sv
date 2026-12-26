@@ -25,7 +25,7 @@ module lpddr5_mc_axi_bridge #(
   input logic [PORTS-1:0] bready_i, rready_i,
   output lpddr5_mc_contract_pkg::lpddr5_mc_axi_b_t [PORTS-1:0] b_o,
   output lpddr5_mc_contract_pkg::lpddr5_mc_axi_read_t [PORTS-1:0] r_o,
-  output logic [PORTS-1:0] late_error_o,
+  output logic [PORTS-1:0] late_error_o, posted_late_toggle_o,
   input logic [PORTS-1:0][1:0][DEPTH-1:0] core_slot_available_i,
   output logic [PORTS-1:0] core_awvalid_o, core_arvalid_o, core_wvalid_o,
   input logic [PORTS-1:0] core_awready_i, core_arready_i, core_wready_i,
@@ -58,7 +58,7 @@ module lpddr5_mc_axi_bridge #(
   lpddr5_mc_axi_lease_command_t [PORTS-1:0] lease_commands, expected_command_q;
   lpddr5_mc_axi_lease_ack_t [PORTS-1:0] lease_acks;
   logic [PORTS-1:0][63:0] owner_mask_q;
-  logic [PORTS-1:0][31:0] command_token_q, imported_next_q, revoke_watermark_q;
+  logic [PORTS-1:0][63:0] command_token_q, imported_next_q, revoke_watermark_q;
   logic [PORTS-1:0] command_pending_q, ack_received_q, revoke_targets_q, revoke_sent_q;
   logic [31:0] boot_epoch_q;
   logic revoke_complete;
@@ -82,9 +82,21 @@ module lpddr5_mc_axi_bridge #(
   lpddr5_mc_reset_sync link_reset (
     .clk_i(core_clk_i),.arst_ni(link_arst_n),.rst_no(link_reset_n)
   );
+  // Link reset immediately fences the queues. Stretch even a sub-CK AXI
+  // reset through local release, then sample it as data for CK decisions.
+  // No raw AXI reset deassertion reaches the fault expression.
+  logic peers_released_n;
+  (* ASYNC_REG = "TRUE" *) logic [1:0] peer_reset_sync_q;
+  lpddr5_mc_reset_sync peer_reset (
+    .clk_i(core_clk_i),.arst_ni(&axi_rst_ni),.rst_no(peers_released_n)
+  );
+  always_ff @(posedge core_clk_i or negedge core_reset_n) begin
+    if (!core_reset_n) peer_reset_sync_q <= '1;
+    else peer_reset_sync_q <= {peer_reset_sync_q[0],!peers_released_n};
+  end
   assign initialized_o = &endpoint_initialized;
   assign fault_o = was_active_q && ((!rearming_q && (|endpoint_fault))
-    || protocol_fault_q || !( &axi_rst_ni));
+    || protocol_fault_q || peer_reset_sync_q[1]);
   assign abort_settled_o = (&endpoint_abort_settled) && state_q == IDLE;
   assign host_settled_o = (&endpoint_settled) && state_q == IDLE
     && (!(fatal_i || fault_o) || abort_settled_o);
@@ -93,7 +105,7 @@ module lpddr5_mc_axi_bridge #(
   assign admission_busy_o = enable_i || (enable_seen_q && !enable_i) || !quiesce_issued_q
     || state_q != IDLE || !(&endpoint_admission_idle)
     || endpoint_quiesce_ack != {PORTS{quiesce_request_q}};
-  assign rearm_ready_o = link_reset_n && !enable_i && cfg_valid_i && core_settled_i
+  assign rearm_ready_o = link_reset_n && !peer_reset_sync_q[1] && !enable_i && cfg_valid_i && core_settled_i
     && (&endpoint_transport_reset_ready) && host_settled_o && !admission_busy_o && !rearming_q;
   assign rearm = rearm_i && rearm_ready_o;
   // Rearm may install a source epoch before every port acknowledges it. Keep
@@ -139,6 +151,7 @@ module lpddr5_mc_axi_bridge #(
         if (accepted_valid[p] && initialized_o && !fault_o
             && (accepted[p].boot_epoch != cfg_i.boot_epoch || accepted[p].config_epoch != cfg_i.config_epoch
                 || accepted[p].address.sequence_number != imported_next_q[p]
+                || accepted[p].address.generation != imported_next_q[p][15:0]
                 || accepted[p].footprint == 0
                 || (accepted[p].footprint & owner_mask_q[p]) != accepted[p].footprint)) protocol_fault_q <= 1;
         if (lease_valid[p] && lease_ready[p]) begin
@@ -155,7 +168,7 @@ module lpddr5_mc_axi_bridge #(
         end
         if ((state_q == SEND_REVOKE && revoke_targets_q[p] && !revoke_sent_q[p]
               || state_q == SEND_GRANT && selected_q == PORT_BITS'(p))
-            && command_token_q[p] == 32'hffffffff) protocol_fault_q <= 1;
+            && command_token_q[p] == '1) protocol_fault_q <= 1;
       end
       case (state_q)
         IDLE: if (selected >= 0) begin
@@ -203,6 +216,7 @@ module lpddr5_mc_axi_bridge #(
       if (accepted_valid[p] && initialized_o && !fault_o
           && accepted[p].boot_epoch == cfg_i.boot_epoch && accepted[p].config_epoch == cfg_i.config_epoch
           && accepted[p].address.sequence_number == imported_next_q[p]
+          && accepted[p].address.generation == imported_next_q[p][15:0]
           && accepted[p].footprint != 0
           && (accepted[p].footprint & owner_mask_q[p]) == accepted[p].footprint) begin
         if (accepted[p].write_access) begin
@@ -219,10 +233,10 @@ module lpddr5_mc_axi_bridge #(
       if (state_q == SEND_REVOKE) begin
         lease_commands[p].revoke = 1; lease_commands[p].mask = owner_mask_q[p];
         lease_valid[p] = revoke_targets_q[p] && !revoke_sent_q[p]
-          && command_token_q[p] != 32'hffffffff && !fault_o;
+          && command_token_q[p] != '1 && !fault_o;
       end else if (state_q == SEND_GRANT && selected_q == PORT_BITS'(p)) begin
         lease_commands[p].mask = owner_mask_q[p];
-        lease_valid[p] = command_token_q[p] != 32'hffffffff && !fault_o;
+        lease_valid[p] = command_token_q[p] != '1 && !fault_o;
       end
     end
     // Round-robin miss selection prevents a continuously missing source from
@@ -263,6 +277,7 @@ module lpddr5_mc_axi_bridge #(
       .core_initialized_o(endpoint_initialized[p]),.core_fault_o(endpoint_fault[p]),.core_settled_o(endpoint_settled[p]),
       .core_abort_settled_o(endpoint_abort_settled[p]),
       .core_admission_idle_o(endpoint_admission_idle[p]),
+      .cold_rst_ni,.posted_late_toggle_o(posted_late_toggle_o[p]),
       .late_error_o(late_error_o[p]),.awvalid_i(awvalid_i[p]),.arvalid_i(arvalid_i[p]),.wvalid_i(wvalid_i[p]),
       .awready_o(awready_o[p]),.arready_o(arready_o[p]),.wready_o(wready_o[p]),.aw_i(aw_i[p]),.ar_i(ar_i[p]),.w_i(w_i[p]),
       .bvalid_o(bvalid_o[p]),.rvalid_o(rvalid_o[p]),.bready_i(bready_i[p]),.rready_i(rready_i[p]),.b_o(b_o[p]),.r_o(r_o[p]),

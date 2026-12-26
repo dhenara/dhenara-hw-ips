@@ -11,7 +11,7 @@ module lpddr5_mc_granule_adapter #(
   input logic request_valid_i,
   output logic request_ready_o,
   input lpddr5_mc_contract_pkg::lpddr5_mc_granule_t request_i,
-  output logic physical_valid_o,
+  output logic physical_valid_o,physical_split_o,
   input logic physical_ready_i,
   output lpddr5_mc_contract_pkg::lpddr5_mc_granule_t physical_o,
   input logic result_valid_i,
@@ -68,12 +68,12 @@ module lpddr5_mc_granule_adapter #(
   always_ff @(posedge clk_ck_i or negedge rst_ni) begin
     if(!rst_ni) begin
       for(int s=0;s<DEPTH;s++) slots_q[s]<='0;
-      sequence_q<=1;physical_valid_o<=0;physical_o<='0;
+      sequence_q<=1;physical_valid_o<=0;physical_split_o<=0;physical_o<='0;
       completion_valid_o<=0;completion_o<='0;fault_o<=0;stale_results_o<=0;
       output_slot_q<=0;command_slot_q<=0;command_half_q<=0;
     end else if(destructive_reset_i) begin
       for(int s=0;s<DEPTH;s++) slots_q[s]<='0;
-      sequence_q<=1;physical_valid_o<=0;completion_valid_o<=0;fault_o<=0;
+      sequence_q<=1;physical_valid_o<=0;physical_split_o<=0;completion_valid_o<=0;fault_o<=0;
     end else begin
       if(request_valid_i && duplicate) fault_o<=1;
       if(request_valid_i && request_ready_o) begin
@@ -91,6 +91,8 @@ module lpddr5_mc_granule_adapter #(
       end
       if(!physical_valid_o && send_slot>=0 && sequence_q!='1 && !fault_o) begin
         physical_valid_o<=1;physical_o<=slots_q[send_slot].granule;
+        // Both halves require MWR16, even if all bytes in this half are enabled.
+        physical_split_o<=slots_q[send_slot].split;
         physical_o.tag<=sequence_q;physical_o.generation<=0;
         slots_q[send_slot].allocated[send_half]<=1;slots_q[send_slot].tags[send_half]<=sequence_q;
         command_slot_q<=send_slot;command_half_q<=send_half;sequence_q<=sequence_q+1;

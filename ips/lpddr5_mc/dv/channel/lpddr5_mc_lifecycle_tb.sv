@@ -58,6 +58,61 @@ module lpddr5_mc_lifecycle_tb;
     end
     $fatal(1,"LP request");
   endtask
+  // A waiting source holds valid through unsolicited PHY ownership. If
+  // ownership is requested after FSP acceptance, the source must not retry.
+  task automatic fsp_preemption(input bit at_dispatch, master, sr);
+    reset();boot();
+    if(!at_dispatch) begin
+      assert(command_ready) else $fatal(1,"FSP not ready before preemption");
+      send(CH_CMD_FSP);
+    end
+    command=CH_CMD_FSP;command_valid=at_dispatch;
+    management.phyupd_req=!master;management.phymstr_req=master;
+    management.phymstr_cs_state=sr ? 0 : 3;management.phymstr_state_sel=1;
+    #1;assert(!command_ready && !fsp_request) else $fatal(1,"PHY ownership consumed a waiting FSP");
+    tick();
+    if(master) begin
+      for(int i=0;i<32 && !master_ack;i++) begin
+        assert(!command_ready && !fsp_request && !fault) else $fatal(1,"master entry lost priority");
+        tick();
+      end
+      assert(master_ack && !command_ready && !fsp_request) else $fatal(1,"missing PHY master grant");
+      reports=0;tick();reports=3;rank_sr=sr ? 3 : 0;management.phymstr_req=0;tick();
+      assert(!master_ack && !fault) else $fatal(1,"failed PHY master return");
+    end else begin
+      for(int i=0;i<8 && !update_window;i++) begin
+        assert(!command_ready && !fsp_request && !fault) else $fatal(1,"update entry lost priority");
+        tick();
+      end
+      assert(update_window && !fsp_request && !command_ready) else $fatal(1,"missing PHY update window");
+      update_busy=1;tick();management.phyupd_req=0;update_busy=0;update_done=1;tick();update_done=0;
+    end
+    // Replenish the reserve only after the PHY has relinquished ownership.
+    budget=fsp_admission_budget(profile,target_profile)+1;
+    for(int i=0;i<200 && !maintenance_enable;i++) begin
+      assert(!command_ready && !fsp_request && !fault) else $fatal(1,"FSP during PHY return");
+      tick();
+    end
+    assert(maintenance_enable && command_ready==at_dispatch && !fault && !rejected)
+      else $fatal(1,"lost or duplicated FSP after PHY return");
+    tick();command_valid=0;
+    repeat(3) begin
+      assert(maintenance_enable && !command_ready && !fsp_request && !fault)
+        else $fatal(1,"deferred FSP bypassed its reserve");
+      tick();
+    end
+    budget=fsp_admission_budget(profile,target_profile)+2;tick();
+    assert(fsp_request && !maintenance_enable && !fault) else $fatal(1,"deferred FSP failed to issue");
+    fsp_busy=1;tick();fsp_busy=0;
+    assert(!fsp_request && !command_ready) else $fatal(1,"duplicate deferred FSP");
+    fsp_done=1;tick();fsp_done=0;
+    repeat(3) begin
+      assert(state_value==1 && command_ready && !fault && trusted && !rejected && !fsp_request)
+        else $fatal(1,"FSP must settle once after PHY ownership");
+      tick();
+    end
+    $display("FSP_PHY_PREEMPTION_PASS dispatch=%0b master=%0b sr=%0b",at_dispatch,master,sr);
+  endtask
   task automatic assert_fault;
     tick(); assert(fault && !trusted && !admission && owner==LPDDR5_MC_OWN_FAULT) else $fatal(1,"missing lifecycle fault");
   endtask
@@ -65,6 +120,11 @@ module lpddr5_mc_lifecycle_tb;
     logic [31:0] diagnostic;
     profile=fixture_profile(0,0,0,0,0,0);
     target_profile=fixture_profile(1,0,0,0,0,0);
+    for(int dispatch=0;dispatch<2;dispatch++) begin
+      fsp_preemption(1'(dispatch),0,0);
+      fsp_preemption(1'(dispatch),1,0);
+      fsp_preemption(1'(dispatch),1,1);
+    end
     reset(); repeat(8) tick(); assert(!train_request && !train_done && !trusted) else $fatal(1,"stale high boot");
     train_ack=1; token=0; tick(); train_ack=0; assert(rejected && !train_done) else $fatal(1,"unrequested token");
     boot(); send(CH_CMD_ENABLE); assert(admission) else $fatal(1,"enable");
@@ -152,6 +212,16 @@ module lpddr5_mc_lifecycle_tb;
     assert(boot_epoch==1 && first_fault==diagnostic && !trusted) else $fatal(1,"raw-reset recovery diagnostics");
     rst_n=0;tick();rst_n=1;repeat(2) tick();
     assert(boot_epoch==1 && first_fault==diagnostic) else $fatal(1,"second raw reset reused identity or lost diagnostics");
+    profile_ready=1;management.training_epoch=1;management.init_complete=0;tick();
+    management.init_complete=1;
+    for(int old=0;old<=1;old++) begin
+      profile_epoch=32'(old);tick();tick();
+      assert(!train_request && !train_done && !trusted && !admission && first_fault==diagnostic)
+        else $fatal(1,"warm reset allowed retired profile %0d",old);
+    end
+    profile_epoch=2;boot();
+    assert(boot_epoch==1 && first_fault==diagnostic) else $fatal(1,"fresh boot lost history");
+    $display("LIFECYCLE_RETIRED_RESET_PASS boot=1 rejected=0,1 fresh=2");
     reset();tick();assert(boot_epoch==0 && first_fault==0) else $fatal(1,"cold reset failed to clear retained state");
     $display("PASS lifecycle: fresh boot/token/epoch fencing, true host drain, LP decline/SR update/wakeup, master return attestation, retained faults and destructive fresh recovery"); $finish;
   end

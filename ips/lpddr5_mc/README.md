@@ -4,6 +4,7 @@ Technology-independent AXI4-to-DFI controller IP with host/control and channel R
 
 ## Start here
 
+- [Trial synthesis and controller elaboration](syn/README.md)
 - [Initial release results and evidence](docs/verification/releases/initial/README.md)
 - [Contract basis and implementation status](docs/spec/contracts.md)
 - [Supported profiles and source traceability](docs/spec/profiles.md)

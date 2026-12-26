@@ -552,6 +552,7 @@ def main() -> None:
             "--timescale-override",
             "1ns/1fs" if args.ecc_boundary_case is not None else "1ns/1ps",
             "--assert",
+            *(["-DLPDDR5_MC_LEGACY_APB"] if args.expect_legacy_loss else []),
             *([] if args.benchmark_direction else ["--public-flat-rw"]),
             "-Wall",
             "--output-split",
@@ -795,6 +796,10 @@ def main() -> None:
                 raise RuntimeError(f"Command failed; see {log}")
             elif index >= 2 and (args.family.upper() + "_INTEGRATION_PASS") not in output:
                 raise RuntimeError("Missing behavior completion marker")
+            elif index >= 2 and args.inline_lifecycle and args.ecc_boundary_case is None:
+                if output.splitlines().count("WRAPPER_POSTED_LOSS_PASS port=1 id=108 stalled=1") != 1:
+                    raise RuntimeError("Expected one stalled posted response with software-visible loss")
+                result["posted_loss_checked"] = True
         if args.prepare_wrapper_management:
             after = {
                 str(p.relative_to(REPO)): hashlib.sha256(p.read_bytes()).hexdigest()

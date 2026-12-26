@@ -44,20 +44,21 @@ module lpddr5_mc_coordinator #(
   state_t state_q;
   lpddr5_mc_channel_command_t operation_q;
   logic [CHANNELS-1:0] pending_q,reset_low_q,reset_confirmed_q;
+  logic [CHANNELS-1:0] enable_accepted_q,maintenance_decline;
   logic requested_enable_q,fault_q,rearm_sent_q,rearm_low_seen_q,recover_sent_q,host_monitored_q;
   logic host_epoch_initialized;
   logic [31:0] sequence_q,recovery_boot_q,timer_q;
   logic [31:0] installed_boot_q,installed_epoch_q,idle_q;
   logic [CHANNELS-1:0] quiet_mask,power_down_due,self_refresh_due,sleep_mask_q,sleeping_mask;
-  logic all_runnable,sleep_settled,sleep_quiet;
-  logic all_quiet,all_run,all_failed,all_boot,all_reset,epochs_equal,configuration_match;
+  logic all_runnable,sleep_settled,sleep_quiet,retry_enable,enable_status_fresh_q;
+  logic all_quiet,all_run,all_failed,all_boot,all_reset,all_self_refresh,epochs_equal,configuration_match;
   logic channel_fault,normal_state,recovering,control_fault_seen_q,configuration_current;
   logic unused_command;
   assign unused_command=^{command_i,status_i};
   always_comb begin
     quiet_mask=0;power_down_due=0;self_refresh_due=0;sleeping_mask=0;
     all_runnable=1;sleep_settled=1;sleep_quiet=1;
-    epochs_equal=1;all_quiet=1;all_run=1;all_failed=1;all_boot=1;all_reset=1;
+    epochs_equal=1;all_quiet=1;all_run=1;all_failed=1;all_boot=1;all_reset=1;all_self_refresh=1;
     trained_o=1;trusted_o=1;train_request_o=1;channel_fault=0;
     configuration_match=host_config_valid_i;
     boot_epoch_o=status_i[0].boot_epoch;config_epoch_o=installed_epoch_q;
@@ -74,6 +75,7 @@ module lpddr5_mc_coordinator #(
       epochs_equal &= status_i[c].boot_epoch==boot_epoch_o;
       all_quiet &= status_i[c].state==1 && status_i[c].drained;
       all_run &= status_i[c].state==2;
+      all_self_refresh &= status_i[c].state==4;
       all_reset &= status_i[c].state==0;
       all_failed &= status_i[c].state==5 && status_i[c].fault;
       all_boot &= status_i[c].state==0 && !status_i[c].fault
@@ -94,9 +96,18 @@ module lpddr5_mc_coordinator #(
     fault_o=fault_q || external_fault_i || channel_fault;
     profile_valid_o=configuration_match && epochs_equal && !fault_o;
   end
+  // The wrapper registers status on the same CK that the lifecycle
+  // registers rejection. In trusted, configured QUIET, urgent maintenance
+  // is the only reason to decline an accepted ENABLE. Match the port and
+  // that exact edge. All other command rejections retain their fault path.
+  assign maintenance_decline=(profile_valid_o && trained_o && trusted_o)
+    ? enable_accepted_q & quiet_mask : '0;
+  assign retry_enable=all_runnable && (|quiet_mask) && profile_valid_o && trained_o && trusted_o
+    && !(|management_request_i) && !publication_busy_i && !fault_o;
   assign perf_snapshot_o=state_q==SEND_PERF ? pending_q & perf_ready_i : '0;
   assign quiesced_o=all_quiet && host_settled_i && !host_enable_o;
-  assign state_o=fault_o ? 4'd5 : all_run && host_enable_o ? 4'd2 :
+  // Mixed channel states still report TRANSFER during entry and wake.
+  assign state_o=fault_o ? 4'd5 : all_self_refresh ? 4'd4 : all_run && host_enable_o ? 4'd2 :
     all_quiet ? 4'd1 : all_reset ? 4'd0 : 4'd3;
   // Close source admission before channel drain starts, including unsolicited
   // PHY management. The channel keeps accepted CDC work live through DRAIN.
@@ -129,6 +140,7 @@ module lpddr5_mc_coordinator #(
   end
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if(!rst_ni) begin
+      enable_status_fresh_q<=0;enable_accepted_q<=0;
       state_q<=IDLE;operation_q<=CH_CMD_NONE;pending_q<=0;reset_low_q<=0;reset_confirmed_q<=0;
       requested_enable_q<=0;fault_q<=0;control_fault_seen_q<=0;rearm_sent_q<=0;rearm_low_seen_q<=0;recover_sent_q<=0;
       sequence_q<=0;recovery_boot_q<=0;timer_q<=0;installed_boot_q<=0;installed_epoch_q<=0;idle_q<=0;sleep_mask_q<=0;
@@ -136,6 +148,9 @@ module lpddr5_mc_coordinator #(
       rejected_o<=0;recovery_complete_o<=0;
     end else begin
       control_fault_seen_q<=control_fault_i;
+      enable_status_fresh_q<=state_q==WAIT_ENABLE;
+      enable_accepted_q<=state_q==SEND && operation_q==CH_CMD_ENABLE
+        ? pending_q & command_ready_i : '0;
       host_recover_o<=0;host_rearm_o<=0;train_ack_o<=0;
       rejected_o<=0;recovery_complete_o<=0;
       if(state_q==IDLE || state_q==SLEEP) timer_q<=0;else timer_q<=timer_q+1;
@@ -194,8 +209,7 @@ module lpddr5_mc_coordinator #(
             operation_q<=(|power_down_due) ? CH_CMD_POWER_DOWN : CH_CMD_SELF_REFRESH;
             pending_q<=(|power_down_due) ? power_down_due : self_refresh_due;
             sleep_mask_q<=(|power_down_due) ? power_down_due : self_refresh_due;state_q<=SEND;
-          end else if(requested_enable_q && all_runnable && (|quiet_mask) && profile_valid_o && trained_o && trusted_o
-              && !(|management_request_i) && !publication_busy_i && !fault_o) begin
+          end else if(requested_enable_q && retry_enable) begin
             operation_q<=CH_CMD_ENABLE;pending_q<=quiet_mask;state_q<=SEND;
           end
         end
@@ -221,7 +235,16 @@ module lpddr5_mc_coordinator #(
           end
         end
         WAIT_WAKE: if(sleep_quiet) state_q<=IDLE;
-        WAIT_ENABLE: if(all_run) begin requested_enable_q<=1;state_q<=IDLE;end
+        WAIT_ENABLE: begin
+          if(all_run) begin requested_enable_q<=1;state_q<=IDLE;end
+          // PHY service may return an already enabled destination to QUIET
+          // while its peer still waits for dispatch. Allow the registered
+          // status to catch up after the last handshake before retrying.
+          // Stay within the original command timeout across all retries.
+          else if(enable_status_fresh_q && retry_enable) begin
+            pending_q<=quiet_mask;state_q<=SEND;
+          end
+        end
         WAIT_QUIESCE: if(all_quiet && host_settled_i) state_q<=IDLE;
         SETTLE: if(host_settled_i && all_failed) begin state_q<=RESET_WAIT;reset_low_q<=0;end
         RESET_WAIT: begin
@@ -243,7 +266,8 @@ module lpddr5_mc_coordinator #(
         fault_q<=1;requested_enable_q<=0;
         if(state_q!=IDLE) begin state_q<=IDLE;rejected_o<=1;end
       end
-      if((state_q==SEND || state_q==WAIT_ENABLE || state_q==WAIT_QUIESCE) && (|command_rejected_i)) begin
+      if((state_q==SEND || state_q==WAIT_ENABLE || state_q==WAIT_QUIESCE)
+          && (|(command_rejected_i & ~maintenance_decline))) begin
         fault_q<=1;requested_enable_q<=0;rejected_o<=1;state_q<=IDLE;
       end
       if(!(state_q inside {IDLE,SLEEP}) && timer_q>=32'(COMMAND_TIMEOUT-1)) begin
